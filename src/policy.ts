@@ -404,7 +404,7 @@ export function assertNoSpecialFileOperands(
       // Only a missing entry is left for the program. Any other failure (ENAMETOOLONG
       // when cwd plus the name is too long, EACCES, ELOOP...) refuses: the program,
       // opening the name differently, might still reach a special file.
-      const code = (error as NodeJS.ErrnoException).code;
+      const code = (error as { code?: string }).code;
       if (code === 'ENOENT' || code === 'ENOTDIR') continue;
       refuse(entry.command, operand, `it could not be checked for special files (${code ?? 'error'})`);
     }
