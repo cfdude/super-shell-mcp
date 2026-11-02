@@ -286,6 +286,11 @@ function checkWindows(command: string, spec: ArgPolicy, args: readonly string[])
     if (/["\s]/.test(arg)) {
       refuse(command, arg, 'on Windows, arguments cannot contain double quotes or whitespace');
     }
+    // A doubled backslash (UNC `\\host\share`, `\\?\`, `\\.\`) or an NT `\??\` prefix
+    // can make a program open a network share or device. No argument may contain one.
+    if (arg.includes('\\\\') || arg.includes('\\??\\')) {
+      refuse(command, arg, 'on Windows, UNC, device and NT-namespace paths are not accepted');
+    }
     // Windows tools may treat a `/` anywhere in a token as the start of a switch, so a
     // single argument could carry an unchecked one (`needle/S`, `/I/S`). Windows paths
     // use `\`, so no operand needs `/`, and no flag (or flag value) may hold a second one.

@@ -565,6 +565,18 @@ describe('Windows argument syntax (checked as pure logic on every platform)', ()
     allowed('findstr', ['/I', 'needle', 'C:\\dir\\file.txt']);
   });
 
+  test('UNC and device paths are refused, so no argument can reach a network share', () => {
+    refused('where', ['\\\\host\\share:*']);
+    refused('findstr', ['needle', '\\\\host\\share\\f.txt']);
+    refused('findstr', ['needle', '\\\\?\\C:\\f.txt']);
+    refused('findstr', ['needle', '\\\\.\\pipe\\x']);
+    refused('where', ['C:\\dir;\\\\host\\share:*']);
+    refused('attrib', ['+R', '//host/share/f.txt']);
+    refused('findstr', ['/C:\\\\host\\x', 'f.txt']);
+    refused('findstr', ['needle', '\\??\\UNC\\host\\share\\f.txt']);
+    allowed('where', ['C:\\Windows:notepad']);
+  });
+
   test('a backslash-quote sequence is refused', () => {
     refused('findstr', ['needle', 'C:\\dir\\" /S \\"x']);
     refused('findstr', ['needle', 'a\\"b']);
