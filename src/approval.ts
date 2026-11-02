@@ -78,21 +78,37 @@ export function formatApprovalMessage(request: ApprovalRequest): string {
 }
 
 /**
- * An approver that asks the human through MCP elicitation.
+ * Whether the client can be sent a form elicitation request. The capability names its
+ * modes: `elicitation.form` means form mode. An `elicitation` object naming neither
+ * `form` nor `url` is the pre-mode spelling, which meant form. A client declaring only
+ * `url` mode must never be sent a form.
+ */
+export function isFormElicitationCapable(
+  capabilities: { elicitation?: object } | undefined
+): boolean {
+  const elicitation = capabilities?.elicitation;
+  if (!elicitation || typeof elicitation !== 'object') return false;
+  if ('form' in elicitation) return Boolean((elicitation as { form?: unknown }).form);
+  return !('url' in elicitation);
+}
+
+/**
+ * An approver that asks the human through MCP form elicitation.
  *
- * Only the `elicitation` capability counts: it is the one capability meaning a human is
- * asked. `sampling` would route the decision to a model and is never treated as approval.
- * The capability is checked on every request, after the client has connected.
+ * Only the `elicitation` capability counts, and only in form mode: it is the one
+ * capability meaning a human is asked to answer this server. `sampling` would route the
+ * decision to a model and is never treated as approval. The capability is checked on
+ * every request, after the client has connected.
  */
 export function createElicitationApprover(
   server: Pick<Server, 'getClientCapabilities' | 'elicitInput'>
 ): Approver {
   return async (request: ApprovalRequest): Promise<boolean> => {
-    if (!server.getClientCapabilities()?.elicitation) {
+    if (!isFormElicitationCapable(server.getClientCapabilities())) {
       throw new ApprovalUnavailableError(
         `Command '${request.command}' requires approval, and this MCP client did not declare ` +
-          "the 'elicitation' capability, so a human cannot be asked. Refusing. " +
-          'Use a client that supports elicitation to run approval-gated commands.'
+          "form-mode 'elicitation', so a human cannot be asked. Refusing. " +
+          'Use a client that supports form elicitation to run approval-gated commands.'
       );
     }
 
