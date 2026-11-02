@@ -1,51 +1,47 @@
-import { execFile } from 'child_process';
-import { promisify } from 'util';
-import * as path from 'path';
-import { getPlatformSpecificCommands } from '../utils/command-whitelist-utils.js';
+import { spawn } from 'child_process';
+import {
+  CommandSecurityLevel,
+  checkArguments,
+  defaultCommands,
+  describeArgs,
+  type CommandPolicyEntry,
+} from '../policy.js';
+import { assertBareName, resolveProgram } from '../program-resolver.js';
+import { defaultTrustedDirs, windowsSystemRoot } from '../utils/platform-utils.js';
 
-const execFileAsync = promisify(execFile);
-
-/**
- * Command security level classification
- */
-export enum CommandSecurityLevel {
-  /** Safe commands that can be executed without approval */
-  SAFE = 'safe',
-  /** Commands that run only after a human approves them through MCP elicitation */
-  REQUIRES_APPROVAL = 'requires_approval',
-  /** Commands that are explicitly forbidden */
-  FORBIDDEN = 'forbidden'
-}
+export { CommandSecurityLevel } from '../policy.js';
+export type { ArgPolicy, CommandPolicyEntry } from '../policy.js';
 
 /**
- * Command whitelist entry
- */
-export interface CommandWhitelistEntry {
-  /** The command name */
-  command: string;
-  /** Security level of the command */
-  securityLevel: CommandSecurityLevel;
-  /** Allowed arguments (string for exact match, RegExp for pattern match) */
-  allowedArgs?: Array<string | RegExp>;
-  /** Description of the command for documentation */
-  description?: string;
-}
-
-/**
- * Result of command execution
+ * Result of a command that exited with status 0
  */
 export interface CommandResult {
   /** Standard output from the command */
   stdout: string;
   /** Standard error from the command */
   stderr: string;
+  /** Exit status (always 0 for a resolved result) */
+  exitCode: number;
+}
+
+/** A command that started but did not exit cleanly. Carries what it produced. */
+export class CommandExecutionError extends Error {
+  constructor(
+    message: string,
+    readonly exitCode: number | null,
+    readonly signal: string | null,
+    readonly stdout: string,
+    readonly stderr: string
+  ) {
+    super(message);
+  }
 }
 
 /** What a human is asked to approve. */
 export interface ApprovalRequest {
   /** The command name as requested */
   command: string;
-  /** The program that will be executed */
+  /** The program that will be executed (its real path) */
   program: string;
   /** The trusted-directory path the program was found at, when it differs from `program` */
   resolvedFrom?: string;
@@ -70,11 +66,18 @@ export class ApprovalUnavailableError extends Error {}
 export interface CommandServiceOptions {
   /** Default timeout for command execution in milliseconds (default: 30000) */
   defaultTimeout?: number;
+  /** Largest stdout or stderr, in bytes, before the command is stopped (default: 1 MiB) */
+  maxBuffer?: number;
   /**
    * Approval channel for REQUIRES_APPROVAL commands. Without one, such commands are
    * refused. The MCP server supplies an approver backed by client elicitation.
    */
   approver?: Approver;
+  /**
+   * Directories programs are resolved from. Defaults to the fixed system directories;
+   * exists for tests. The MCP server never sets it.
+   */
+  trustedDirs?: readonly string[];
 }
 
 /**
@@ -103,77 +106,92 @@ function deepFreeze<T>(value: T): T {
   return value;
 }
 
+/** Locale values passed through to children: names only, never paths. */
+const LOCALE_VARS = ['LANG', 'LC_ALL', 'LC_CTYPE'] as const;
+const LOCALE_VALUE = /^[A-Za-z0-9_.@-]{1,64}$/;
+
 /**
- * Service for executing whitelisted commands.
+ * The environment a child receives. Constructed, never inherited: PATH holds only the
+ * trusted directories, and nothing else from the server's environment reaches the child
+ * apart from well-formed locale names.
+ */
+export function buildChildEnv(
+  trustedDirs: readonly string[],
+  platform: string = process.platform,
+  parent: Record<string, string | undefined> = process.env
+): Record<string, string> {
+  if (platform === 'win32') {
+    const root = windowsSystemRoot(parent);
+    return { SystemRoot: root, windir: root, PATH: trustedDirs.join(';') };
+  }
+  const env: Record<string, string> = { PATH: trustedDirs.join(':') };
+  for (const name of LOCALE_VARS) {
+    const value = parent[name];
+    if (value !== undefined && LOCALE_VALUE.test(value)) env[name] = value;
+  }
+  return env;
+}
+
+/**
+ * Service for executing allowlisted commands.
  *
  * The policy is built once, from the built-in defaults, and frozen. Nothing reachable
- * from a request can change it.
+ * from a request can change it. Every request is checked in this order, and the first
+ * failure refuses: bare name, policy entry, FORBIDDEN, arguments, program resolution,
+ * approval. Programs run directly, never through a shell.
  */
 export class CommandService {
-  private readonly policy: Readonly<Record<string, Readonly<CommandWhitelistEntry>>>;
+  private readonly policy: Readonly<Record<string, CommandPolicyEntry>>;
   private readonly defaultTimeout: number;
+  private readonly maxBuffer: number;
   private readonly approver?: Approver;
+  private readonly trustedDirs: readonly string[];
 
   constructor(options: CommandServiceOptions = {}) {
     rejectRemovedOptions(options);
     this.defaultTimeout = options.defaultTimeout ?? 30000;
+    this.maxBuffer = options.maxBuffer ?? 1024 * 1024;
     this.approver = options.approver;
+    this.trustedDirs = Object.freeze([...(options.trustedDirs ?? defaultTrustedDirs())]);
 
-    const policy: Record<string, CommandWhitelistEntry> = Object.create(null);
-    for (const entry of getPlatformSpecificCommands()) {
-      policy[entry.command] = { ...entry };
+    const policy: Record<string, CommandPolicyEntry> = Object.create(null);
+    for (const entry of defaultCommands()) {
+      policy[entry.command] = entry;
     }
     this.policy = deepFreeze(policy);
   }
 
   /**
-   * The effective policy, as a detached copy. Mutating the result changes nothing.
+   * The effective policy as a detached, JSON-safe copy. Mutating it changes nothing.
    */
-  public getPolicy(): { commands: Record<string, CommandWhitelistEntry> } {
-    const commands: Record<string, CommandWhitelistEntry> = {};
+  public getPolicy(): {
+    platform: string;
+    trustedDirectories: string[];
+    approval: string;
+    commands: Record<string, Record<string, unknown>>;
+  } {
+    const commands: Record<string, Record<string, unknown>> = {};
     for (const [name, entry] of Object.entries(this.policy)) {
       commands[name] = {
-        ...entry,
-        allowedArgs: entry.allowedArgs ? [...entry.allowedArgs] : undefined,
+        command: entry.command,
+        securityLevel: entry.securityLevel,
+        description: entry.description,
+        args: describeArgs(entry.args) ?? null,
       };
     }
-    return { commands };
+    return {
+      platform: process.platform,
+      trustedDirectories: [...this.trustedDirs],
+      approval:
+        'requires_approval commands run only after the human approves them through MCP elicitation; ' +
+        'they are refused when the client cannot ask. Arguments not listed are refused. ' +
+        'A command with args null accepts no arguments.',
+      commands,
+    };
   }
 
-  private lookup(name: string): Readonly<CommandWhitelistEntry> | undefined {
+  private lookup(name: string): CommandPolicyEntry | undefined {
     return Object.prototype.hasOwnProperty.call(this.policy, name) ? this.policy[name] : undefined;
-  }
-
-  /**
-   * Validate if a command and its arguments are allowed
-   * @returns The security level of the command or null if not whitelisted
-   */
-  private validateCommand(command: string, args: string[]): CommandSecurityLevel | null {
-    const baseCommand = path.basename(command);
-    const entry = this.lookup(baseCommand);
-    if (!entry) {
-      return null;
-    }
-
-    if (entry.securityLevel === CommandSecurityLevel.FORBIDDEN) {
-      return CommandSecurityLevel.FORBIDDEN;
-    }
-
-    if (entry.allowedArgs && entry.allowedArgs.length > 0) {
-      const allArgsValid = args.every((arg, index) => {
-        const pattern = entry.allowedArgs?.[index];
-        if (!pattern) {
-          return false;
-        }
-        return typeof pattern === 'string' ? arg === pattern : pattern.test(arg);
-      });
-
-      if (!allArgsValid) {
-        return CommandSecurityLevel.REQUIRES_APPROVAL;
-      }
-    }
-
-    return entry.securityLevel;
   }
 
   /**
@@ -201,39 +219,129 @@ export class CommandService {
 
   /**
    * Execute a command
-   * @param command The command to execute
-   * @param args Command arguments
+   * @param command A bare command name from the policy
+   * @param args Command arguments, passed to the program unmodified
    * @param options Additional options
-   * @returns Promise resolving to command output
+   * @returns Promise resolving to command output when the command exits with status 0
    */
   public async executeCommand(
     command: string,
     args: string[] = [],
     options: { timeout?: number } = {}
   ): Promise<CommandResult> {
-    const securityLevel = this.validateCommand(command, args);
+    assertBareName(command);
 
-    if (securityLevel === null) {
-      throw new Error(`Command '${command}' is not in the command policy.`);
+    const entry = this.lookup(command);
+    if (!entry) {
+      throw new Error(
+        `Command '${command}' is not in the command policy. Call get_policy for the commands available.`
+      );
     }
-
-    if (securityLevel === CommandSecurityLevel.FORBIDDEN) {
+    if (entry.securityLevel === CommandSecurityLevel.FORBIDDEN) {
       throw new Error(`Command '${command}' is forbidden by policy.`);
     }
 
-    if (securityLevel === CommandSecurityLevel.REQUIRES_APPROVAL) {
-      await this.requestApproval({ command, program: command, args: [...args], cwd: process.cwd() });
+    // Arguments are checked before execution AND before approval: a disallowed argument
+    // is refused outright, never offered to a human.
+    checkArguments(entry, args);
+
+    const resolved = resolveProgram(command, this.trustedDirs);
+    const cwd = process.cwd();
+
+    if (entry.securityLevel === CommandSecurityLevel.REQUIRES_APPROVAL) {
+      await this.requestApproval({
+        command,
+        program: resolved.program,
+        resolvedFrom: resolved.resolvedFrom,
+        args: [...args],
+        cwd,
+      });
+      // Re-resolve after the human answered: what runs must be what was approved.
+      const again = resolveProgram(command, this.trustedDirs);
+      if (again.program !== resolved.program) {
+        throw new Error(
+          `Refusing '${command}': it resolved to ${again.program} after approval of ${resolved.program}.`
+        );
+      }
     }
 
-    try {
-      const timeout = options.timeout || this.defaultTimeout;
-      const { stdout, stderr } = await execFileAsync(command, args, { timeout });
-      return { stdout, stderr };
-    } catch (error) {
-      if (error instanceof Error) {
-        throw new Error(`Command execution failed: ${error.message}`);
-      }
-      throw error;
-    }
+    return this.run(command, resolved.program, args, cwd, options.timeout || this.defaultTimeout);
+  }
+
+  /**
+   * Run a resolved program. No shell; constructed environment; stdin closed; output
+   * bounded; time bounded. argv[0] is the bare command name, so a multi-call binary
+   * reached through a link behaves as the command that was authorized.
+   */
+  private run(
+    command: string,
+    program: string,
+    args: readonly string[],
+    cwd: string,
+    timeout: number
+  ): Promise<CommandResult> {
+    const maxBuffer = this.maxBuffer;
+    return new Promise((resolve, reject) => {
+      const child = spawn(program, [...args], {
+        argv0: command,
+        cwd,
+        env: buildChildEnv(this.trustedDirs),
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+
+      const out: Buffer[] = [];
+      const err: Buffer[] = [];
+      let outBytes = 0;
+      let errBytes = 0;
+      let failure: string | null = null;
+
+      const stop = (why: string) => {
+        if (failure === null) {
+          failure = why;
+          child.kill('SIGKILL');
+        }
+      };
+      const timer = setTimeout(() => stop(`timed out after ${timeout} ms`), timeout);
+
+      child.stdout?.on('data', (chunk: Buffer) => {
+        outBytes += chunk.length;
+        if (outBytes > maxBuffer) return stop(`output exceeded the ${maxBuffer}-byte limit`);
+        out.push(chunk);
+      });
+      child.stderr?.on('data', (chunk: Buffer) => {
+        errBytes += chunk.length;
+        if (errBytes > maxBuffer) return stop(`error output exceeded the ${maxBuffer}-byte limit`);
+        err.push(chunk);
+      });
+
+      child.on('error', (error) => {
+        clearTimeout(timer);
+        reject(
+          new CommandExecutionError(`Failed to start '${command}': ${error.message}`, null, null, '', '')
+        );
+      });
+
+      child.on('close', (code, signal) => {
+        clearTimeout(timer);
+        const stdout = Buffer.concat(out).toString('utf8');
+        const stderr = Buffer.concat(err).toString('utf8');
+        if (failure === null && code === 0) {
+          resolve({ stdout, stderr, exitCode: 0 });
+          return;
+        }
+        const reason =
+          failure ?? (code !== null ? `exit code ${code}` : `terminated by signal ${signal}`);
+        reject(
+          new CommandExecutionError(
+            `Command '${command}' failed (${reason})${stderr.trim() ? `: ${stderr.trim()}` : ''}`,
+            code,
+            signal,
+            stdout,
+            stderr
+          )
+        );
+      });
+    });
   }
 }

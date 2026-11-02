@@ -11,7 +11,7 @@ import { z } from 'zod';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
 import { createElicitationApprover } from './approval.js';
-import { CommandService } from './services/command-service.js';
+import { CommandExecutionError, CommandService } from './services/command-service.js';
 import { detectPlatform } from './utils/platform-utils.js';
 import { getLogger } from './utils/logger.js';
 
@@ -192,7 +192,16 @@ class SuperShellMcpServer {
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Unknown error occurred';
       logger.info(`[execute_command refused or failed] ${message}`);
-      return { content: [{ type: 'text', text: message }], isError: true };
+      const content = [{ type: 'text', text: message }];
+      // A command that ran but failed keeps its exit status and whatever it printed.
+      if (error instanceof CommandExecutionError) {
+        content.push({
+          type: 'text',
+          text: JSON.stringify({ exitCode: error.exitCode, signal: error.signal }),
+        });
+        if (error.stdout) content.push({ type: 'text', text: error.stdout });
+      }
+      return { content, isError: true };
     }
   }
 

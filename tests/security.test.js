@@ -4,7 +4,7 @@
  * Every test here exercises the REAL compiled build (`npm run build` first), never a
  * mock. All filesystem effects happen inside throwaway directories under os.tmpdir().
  */
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
@@ -21,7 +21,14 @@ import { URL, fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { ElicitRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { CommandService, CommandSecurityLevel } from '../build/services/command-service.js';
+import { escapeForPrompt, formatApprovalMessage } from '../build/approval.js';
+import { checkArguments, defaultCommands } from '../build/policy.js';
+import {
+  CommandService,
+  CommandSecurityLevel,
+  buildChildEnv,
+} from '../build/services/command-service.js';
+import { PlatformType } from '../build/utils/platform-utils.js';
 
 const SERVER = fileURLToPath(new URL('../build/index.js', import.meta.url));
 const POSIX = process.platform !== 'win32';
@@ -104,7 +111,7 @@ describe('GHSA-9rq7-22jx-rx4w / GHSA-wfc9-5qhq-qp6m: SAFE commands cannot run ot
       svc.executeCommand('find', [d, '-maxdepth', '0', '-exec', 'touch', marker, ';']),
     );
     expect(existsSync(marker)).toBe(false);
-    expectRefused(r, /not permitted/);
+    expectRefused(r, /not in the command policy|not permitted/);
   });
 
   ptest('find is absent from the default policy', () => {
@@ -482,5 +489,106 @@ describe('program resolution: only root-owned, non-writable trusted directories'
   ptest('a program missing from every trusted directory is refused', async () => {
     const svc = new CommandService({ trustedDirs: [tmp()] });
     expectRefused(await outcome(svc.executeCommand('ls', [])), /not found/);
+  });
+});
+
+describe('Windows argument syntax (checked as pure logic on every platform)', () => {
+  const win = Object.fromEntries(defaultCommands(PlatformType.WINDOWS).map((e) => [e.command, e]));
+  const refused = (cmd, args) => expect(() => checkArguments(win[cmd], args)).toThrow(/not permitted/);
+  const allowed = (cmd, args) => expect(() => checkArguments(win[cmd], args)).not.toThrow();
+
+  test('cmd.exe builtins are not offered', () => {
+    for (const b of ['dir', 'type', 'cd', 'ver', 'echo', 'copy', 'move', 'rename', 'mkdir', 'rmdir']) {
+      expect(win[b]).toBeUndefined();
+    }
+  });
+
+  test('findstr: file-reading and recursive options refused with either prefix, any case', () => {
+    for (const f of ['/S', '-s', '/F:list.txt', '-f:list.txt', '/G:pats.txt', '/g:pats.txt', '/D:C:\\']) {
+      refused('findstr', [f, 'needle', 'file.txt']);
+    }
+    allowed('findstr', ['/I', '-n', '/C:two words', 'file.txt']);
+  });
+
+  test('where: recursive /R refused; whoami takes no operands', () => {
+    refused('where', ['/R', 'C:\\', 'notepad']);
+    refused('where', ['-r', 'C:\\', 'notepad']);
+    allowed('where', ['/Q', 'notepad']);
+    refused('whoami', ['someone']);
+    allowed('whoami', ['/user']);
+  });
+
+  test('attrib: only read-only/archive changes, no /S recursion', () => {
+    allowed('attrib', ['+R', 'file.txt']);
+    allowed('attrib', ['-A', 'file.txt']);
+    for (const f of ['+H', '+S', '/S', '-s', '/D']) refused('attrib', [f, 'file.txt']);
+  });
+});
+
+describe('execution', () => {
+  ptest('a non-zero exit is reported with its exit code', async () => {
+    const svc = new CommandService();
+    const r = await outcome(svc.executeCommand('ls', [join(tmp(), 'missing')]));
+    expectRefused(r, /exit code [1-9]/);
+    expect(r.error.exitCode).toBeGreaterThan(0);
+  });
+
+  ptest('output beyond maxBuffer stops the command', async () => {
+    const d = tmp();
+    const big = join(d, 'big.txt');
+    writeFileSync(big, 'x'.repeat(20000));
+    const svc = new CommandService({ approver: recordingApprover(true), maxBuffer: 256 });
+    expectRefused(await outcome(svc.executeCommand('cat', [big])), /exceeded the 256-byte limit/);
+  });
+
+  ptest('a command that never finishes is stopped by the timeout', async () => {
+    const d = tmp();
+    const fifo = join(d, 'fifo');
+    execFileSync('/usr/bin/mkfifo', [fifo]);
+    const svc = new CommandService({ approver: recordingApprover(true) });
+    const r = await outcome(svc.executeCommand('cat', [fifo], { timeout: 300 }), 5000);
+    expectRefused(r, /timed out after 300 ms/);
+  });
+
+  ptest('stdin is closed: a reader with no operand does not hang', async () => {
+    const svc = new CommandService({ approver: recordingApprover(true) });
+    const r = await outcome(svc.executeCommand('grep', ['x'], { timeout: 5000 }), 3000);
+    expect(r.status).toBe('rejected');
+    expect(r.error.exitCode).toBe(1);
+  });
+
+  test('the child environment is constructed, not inherited', () => {
+    const env = buildChildEnv(['/bin', '/usr/bin'], 'darwin', {
+      PATH: '/attacker/bin:/usr/bin',
+      DYLD_INSERT_LIBRARIES: '/attacker/x.dylib',
+      LD_PRELOAD: '/attacker/x.so',
+      LANG: 'en_US.UTF-8',
+      LC_ALL: '/attacker/locale',
+    });
+    expect(env).toEqual({ PATH: '/bin:/usr/bin', LANG: 'en_US.UTF-8' });
+    const winEnv = buildChildEnv(['C:\\Windows\\System32'], 'win32', {
+      SystemRoot: 'C:\\Windows',
+      ComSpec: 'C:\\evil.exe',
+    });
+    expect(winEnv).toEqual({
+      SystemRoot: 'C:\\Windows',
+      windir: 'C:\\Windows',
+      PATH: 'C:\\Windows\\System32',
+    });
+  });
+});
+
+describe('approval prompt', () => {
+  test('control and bidirectional characters cannot disguise an argument', () => {
+    const msg = formatApprovalMessage({
+      command: 'mv',
+      program: '/bin/mv',
+      args: ['safe.txt\u202Etxt.exe', 'a\nProgram:    /bin/true'],
+      cwd: '/tmp',
+    });
+    expect(msg).not.toMatch(/[\u202E]/);
+    expect(msg).toContain('\\u202e');
+    expect(msg.split('\n').filter((l) => l.startsWith('Program:'))).toHaveLength(1);
+    expect(escapeForPrompt('plain')).toBe('"plain"');
   });
 });

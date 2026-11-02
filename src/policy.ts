@@ -1,0 +1,325 @@
+import { PlatformType, detectPlatform } from './utils/platform-utils.js';
+
+/**
+ * Command security level classification
+ */
+export enum CommandSecurityLevel {
+  /** Runs without approval, provided every argument is permitted */
+  SAFE = 'safe',
+  /** Runs only after a human approves it through MCP elicitation */
+  REQUIRES_APPROVAL = 'requires_approval',
+  /** Always refused */
+  FORBIDDEN = 'forbidden',
+}
+
+/**
+ * The arguments a command accepts. Anything this does not allow is refused outright;
+ * it is never escalated to approval.
+ */
+export interface ArgPolicy {
+  /** Argument syntax: POSIX getopt (`-l`, `--long`, `--`) or Windows (`/X`, `-X`). */
+  readonly syntax: 'posix' | 'windows';
+  /** Flags accepted as written. Short POSIX flags may also be combined (`-la`). */
+  readonly flags: readonly string[];
+  /**
+   * Flags that take a value, each with the pattern the value must match.
+   * POSIX: `-n 5`, `-n5`, `-in5`, `--name=value`. Windows keys end in `:` (`/C:value`).
+   */
+  readonly valueFlags?: Readonly<Record<string, RegExp>>;
+  /** How many non-flag operands are accepted. */
+  readonly maxOperands: number | 'unlimited';
+  /** Windows only: further characters that introduce a flag (attrib uses `+`). */
+  readonly extraFlagPrefixes?: readonly string[];
+}
+
+export interface CommandPolicyEntry {
+  /** Bare command name; resolved against the trusted program directories. */
+  readonly command: string;
+  readonly securityLevel: CommandSecurityLevel;
+  readonly description: string;
+  /** Accepted arguments. Absent means the command accepts no arguments at all. */
+  readonly args?: ArgPolicy;
+}
+
+export class ArgumentNotPermittedError extends Error {}
+
+const NUMBER = /^\d+$/;
+const TAIL_NUMBER = /^\+?\d+$/;
+const ANY = /^[\s\S]*$/;
+
+const posix = (
+  flags: string[],
+  maxOperands: number | 'unlimited' = 'unlimited',
+  valueFlags?: Record<string, RegExp>
+): ArgPolicy => ({ syntax: 'posix', flags, maxOperands, valueFlags });
+
+const windows = (
+  flags: string[],
+  maxOperands: number | 'unlimited' = 'unlimited',
+  valueFlags?: Record<string, RegExp>,
+  extraFlagPrefixes?: string[]
+): ArgPolicy => ({ syntax: 'windows', flags, maxOperands, valueFlags, extraFlagPrefixes });
+
+/*
+ * Admission rule for the defaults: no command may execute another program, evaluate
+ * code, read a second input it was not given as an operand, or recurse. That is why
+ * `find`, `xargs`, interpreters and shells are absent, why grep has no -f/--file, -r,
+ * -R or -d, and why recursion flags are excluded from ls, cp, chmod and chown.
+ *
+ * Readers that can print any file the user can read (cat, head, tail, grep) require
+ * approval, because there is no path confinement yet.
+ */
+function posixCommands(): CommandPolicyEntry[] {
+  const S = CommandSecurityLevel.SAFE;
+  const A = CommandSecurityLevel.REQUIRES_APPROVAL;
+  const F = CommandSecurityLevel.FORBIDDEN;
+  return [
+    { command: 'echo', securityLevel: S, description: 'Print text to standard output', args: posix(['-n']) },
+    {
+      command: 'ls',
+      securityLevel: S,
+      description: 'List directory contents (no recursion)',
+      args: posix(['-1', '-A', '-F', '-a', '-d', '-h', '-l', '-r', '-t']),
+    },
+    { command: 'pwd', securityLevel: S, description: 'Print working directory' },
+    {
+      command: 'wc',
+      securityLevel: S,
+      description: 'Print newline, word, and byte counts',
+      args: posix(['-l', '-w', '-c', '-m']),
+    },
+    {
+      command: 'cat',
+      securityLevel: A,
+      description: 'Print files',
+      args: posix(['-n', '-b', '-s']),
+    },
+    {
+      command: 'head',
+      securityLevel: A,
+      description: 'Print the first part of files',
+      args: posix([], 'unlimited', { '-n': NUMBER, '-c': NUMBER }),
+    },
+    {
+      command: 'tail',
+      securityLevel: A,
+      description: 'Print the last part of files (no follow mode)',
+      args: posix([], 'unlimited', { '-n': TAIL_NUMBER, '-c': TAIL_NUMBER }),
+    },
+    {
+      command: 'grep',
+      securityLevel: A,
+      description: 'Search files for a pattern (no recursion, no pattern files)',
+      args: posix(
+        ['-i', '-n', '-v', '-c', '-l', '-L', '-w', '-x', '-E', '-F', '-h', '-H', '-o', '-q', '-s'],
+        'unlimited',
+        { '-A': NUMBER, '-B': NUMBER, '-C': NUMBER, '-m': NUMBER, '-e': ANY }
+      ),
+    },
+    { command: 'mv', securityLevel: A, description: 'Move (rename) files', args: posix(['-n', '-v']) },
+    {
+      command: 'cp',
+      securityLevel: A,
+      description: 'Copy files (no recursion)',
+      args: posix(['-n', '-p', '-v']),
+    },
+    { command: 'mkdir', securityLevel: A, description: 'Create directories', args: posix(['-p', '-v']) },
+    {
+      command: 'touch',
+      securityLevel: A,
+      description: 'Change file timestamps or create empty files',
+      args: posix(['-c']),
+    },
+    {
+      command: 'chmod',
+      securityLevel: A,
+      description: 'Change file mode bits (no recursion)',
+      args: posix([]),
+    },
+    {
+      command: 'chown',
+      securityLevel: A,
+      description: 'Change file owner and group (no recursion)',
+      args: posix([]),
+    },
+    { command: 'rm', securityLevel: F, description: 'Remove files or directories' },
+    { command: 'sudo', securityLevel: F, description: 'Execute a command as another user' },
+  ];
+}
+
+/*
+ * Windows: only real executables in System32. cmd.exe builtins (dir, type, cd, ver,
+ * echo, copy, move, rename, mkdir, rmdir) cannot run without a shell, so they are absent.
+ * Windows tools accept `-` as well as `/` and are case-insensitive; both are handled.
+ */
+function windowsCommands(): CommandPolicyEntry[] {
+  const S = CommandSecurityLevel.SAFE;
+  const A = CommandSecurityLevel.REQUIRES_APPROVAL;
+  const F = CommandSecurityLevel.FORBIDDEN;
+  return [
+    {
+      command: 'where',
+      securityLevel: S,
+      description: 'Locate programs (no recursive /R search)',
+      args: windows(['/Q', '/F', '/T']),
+    },
+    {
+      command: 'whoami',
+      securityLevel: S,
+      description: 'Display current user',
+      args: windows(['/USER', '/GROUPS', '/PRIV', '/ALL', '/UPN', '/FQDN', '/LOGONID'], 0),
+    },
+    { command: 'hostname', securityLevel: S, description: 'Display computer name' },
+    {
+      command: 'findstr',
+      securityLevel: A,
+      description: 'Search files for strings (no /S, /F:, /G: or /D:)',
+      args: windows(['/B', '/E', '/L', '/R', '/I', '/X', '/V', '/N', '/M', '/O'], 'unlimited', {
+        '/C:': ANY,
+      }),
+    },
+    {
+      command: 'attrib',
+      securityLevel: A,
+      description: 'Change read-only and archive attributes (no /S recursion)',
+      args: windows(['+R', '-R', '+A', '-A'], 'unlimited', undefined, ['+']),
+    },
+    { command: 'del', securityLevel: F, description: 'Delete files' },
+    { command: 'erase', securityLevel: F, description: 'Delete files' },
+    { command: 'format', securityLevel: F, description: 'Format a disk' },
+    { command: 'runas', securityLevel: F, description: 'Execute a program as another user' },
+  ];
+}
+
+/** The built-in command policy for a platform. */
+export function defaultCommands(platform: PlatformType = detectPlatform()): CommandPolicyEntry[] {
+  return platform === PlatformType.WINDOWS ? windowsCommands() : posixCommands();
+}
+
+function refuse(command: string, arg: string, why: string): never {
+  throw new ArgumentNotPermittedError(
+    `Argument ${JSON.stringify(arg)} is not permitted for '${command}': ${why}. ` +
+      'Call get_policy for the arguments each command accepts.'
+  );
+}
+
+function checkValue(command: string, flag: string, value: string | undefined, pattern: RegExp): void {
+  if (value === undefined) refuse(command, flag, 'it requires a value');
+  if (!pattern.test(value)) refuse(command, `${flag} ${value}`, 'the value is not permitted');
+}
+
+/**
+ * Check POSIX arguments the way getopt reads them. GNU tools permute, so a flag after
+ * an operand is still a flag: every dash-led argument is checked until `--`.
+ */
+function checkPosix(command: string, spec: ArgPolicy, args: readonly string[]): number {
+  const valueFlags = spec.valueFlags ?? {};
+  const hasValueFlag = (f: string) => Object.prototype.hasOwnProperty.call(valueFlags, f);
+  let operands = 0;
+  let endOfOptions = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (endOfOptions || arg === '-' || !arg.startsWith('-')) {
+      operands++;
+      continue;
+    }
+    if (arg === '--') {
+      endOfOptions = true;
+      continue;
+    }
+    if (arg.startsWith('--')) {
+      if (spec.flags.includes(arg)) continue;
+      const eq = arg.indexOf('=');
+      const name = eq >= 0 ? arg.slice(0, eq) : arg;
+      if (hasValueFlag(name)) {
+        checkValue(command, name, eq >= 0 ? arg.slice(eq + 1) : args[++i], valueFlags[name]);
+        continue;
+      }
+      refuse(command, arg, 'long options must match an allowed option exactly');
+    }
+    // A short-flag cluster: every letter must be allowed. A value-taking letter consumes
+    // the rest of the cluster, or the next argument when the cluster ends with it.
+    const letters = arg.slice(1);
+    for (let j = 0; j < letters.length; j++) {
+      const flag = `-${letters[j]}`;
+      if (hasValueFlag(flag)) {
+        const rest = letters.slice(j + 1);
+        checkValue(command, flag, rest.length > 0 ? rest : args[++i], valueFlags[flag]);
+        break;
+      }
+      if (!spec.flags.includes(flag)) {
+        refuse(command, arg, `flag ${flag} is not allowed`);
+      }
+    }
+  }
+  return operands;
+}
+
+/** Windows tools take `/X` or `-X`, case-insensitively, and `/X:value` for values. */
+function checkWindows(command: string, spec: ArgPolicy, args: readonly string[]): number {
+  const prefixes = ['/', '-', ...(spec.extraFlagPrefixes ?? [])];
+  const flags = spec.flags.map((f) => f.toUpperCase());
+  const valueFlags = Object.entries(spec.valueFlags ?? {}).map(
+    ([k, v]) => [k.toUpperCase(), v] as const
+  );
+  let operands = 0;
+
+  for (const arg of args) {
+    if (!prefixes.some((p) => arg.startsWith(p))) {
+      operands++;
+      continue;
+    }
+    const upper = arg.toUpperCase();
+    if (flags.includes(upper)) continue;
+    const normalized = upper.startsWith('-') ? `/${upper.slice(1)}` : upper;
+    if (flags.includes(normalized)) continue;
+    const valueFlag = valueFlags.find(([k]) => normalized.startsWith(k));
+    if (valueFlag) {
+      checkValue(command, valueFlag[0], arg.slice(valueFlag[0].length), valueFlag[1]);
+      continue;
+    }
+    refuse(command, arg, 'flag is not allowed');
+  }
+  return operands;
+}
+
+/**
+ * Refuse unless every argument is permitted by the command's argument policy.
+ * A command with no argument policy accepts no arguments.
+ */
+export function checkArguments(entry: CommandPolicyEntry, args: readonly string[]): void {
+  for (const arg of args) {
+    if (arg.includes('\0')) refuse(entry.command, arg, 'arguments cannot contain NUL');
+  }
+  const spec = entry.args;
+  if (!spec) {
+    if (args.length > 0) refuse(entry.command, args[0], 'this command accepts no arguments');
+    return;
+  }
+  const operands =
+    spec.syntax === 'windows'
+      ? checkWindows(entry.command, spec, args)
+      : checkPosix(entry.command, spec, args);
+  if (spec.maxOperands !== 'unlimited' && operands > spec.maxOperands) {
+    refuse(
+      entry.command,
+      args[args.length - 1],
+      `at most ${spec.maxOperands} operand${spec.maxOperands === 1 ? '' : 's'} accepted`
+    );
+  }
+}
+
+/** JSON-safe view of an argument policy, for get_policy. */
+export function describeArgs(spec: ArgPolicy | undefined): Record<string, unknown> | undefined {
+  if (!spec) return undefined;
+  return {
+    syntax: spec.syntax,
+    flags: [...spec.flags],
+    valueFlags: Object.fromEntries(
+      Object.entries(spec.valueFlags ?? {}).map(([k, v]) => [k, v.source])
+    ),
+    maxOperands: spec.maxOperands,
+    ...(spec.extraFlagPrefixes ? { extraFlagPrefixes: [...spec.extraFlagPrefixes] } : {}),
+  };
+}
