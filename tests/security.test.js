@@ -17,7 +17,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { URL, fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { ElicitRequestSchema } from '@modelcontextprotocol/sdk/types.js';
@@ -235,7 +235,8 @@ describe('CWE-78: no shell interpretation, ever', () => {
     for (const f of ['../src/services/command-service.ts', '../src/index.ts']) {
       const src = readFileSync(new URL(f, import.meta.url), 'utf8');
       expect(src).not.toMatch(/\bshell\s*:/);
-      expect(src).not.toMatch(/useShell/);
+      expect(src).not.toMatch(/(this|options|commandExecution\??)\.useShell/);
+      expect(src).not.toMatch(/SUPER_SHELL_SHELL_PATH\s*\|\||CUSTOM_SHELL\s*\|\|/);
     }
   });
 

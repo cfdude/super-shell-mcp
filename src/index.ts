@@ -18,6 +18,28 @@ import { dirname } from 'path';
 import { CommandService, CommandSecurityLevel } from './services/command-service.js';
 import { getLogger, Logger } from './utils/logger.js';
 
+/**
+ * Shell execution was removed in 3.0.0. A host still configured for it is refused at
+ * startup rather than silently run without it, so nobody believes a shell is in use.
+ * This runs before anything else, including the logger.
+ */
+const REMOVED_SHELL_ENV = [
+  'SUPER_SHELL_USE_SHELL',
+  'SUPER_SHELL_ENABLE_SHELL',
+  'CUSTOM_SHELL',
+  'SUPER_SHELL_SHELL_PATH',
+] as const;
+const removedShellEnvSet = REMOVED_SHELL_ENV.filter((name) => process.env[name] !== undefined);
+if (removedShellEnvSet.length > 0) {
+  console.error(
+    `super-shell-mcp: refusing to start. ${removedShellEnvSet.join(', ')} ` +
+      `${removedShellEnvSet.length === 1 ? 'is' : 'are'} set, but shell execution was removed in 3.0.0. ` +
+      'Commands now always run directly, with no shell interpretation of arguments. ' +
+      `Remove ${REMOVED_SHELL_ENV.join(', ')} from this server's environment and restart.`
+  );
+  process.exit(1);
+}
+
 // In ESM, __dirname is not available directly, so we create it
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -33,13 +55,10 @@ const logger = getLogger(LOG_FILE, true);
  * SuperShellMcpServer - MCP server for executing shell commands across multiple platforms
  */
 interface CommandExecutionOptions {
-  shell?: string;
-  useShell?: boolean;
   defaultTimeout?: number;
 }
 
 interface SuperShellMcpServerOptions {
-  shell?: string;
   commandExecution?: CommandExecutionOptions;
 }
 
@@ -49,10 +68,7 @@ class SuperShellMcpServer {
   private pendingApprovals: Map<string, { command: string; args: string[] }>;
 
   constructor(options?: SuperShellMcpServerOptions) {
-    // Initialize the command service with auto-detected or specified shell
     this.commandService = new CommandService({
-      shell: options?.commandExecution?.shell ?? options?.shell,
-      useShell: options?.commandExecution?.useShell,
       defaultTimeout: options?.commandExecution?.defaultTimeout,
     });
     this.pendingApprovals = new Map();
@@ -140,7 +156,7 @@ class SuperShellMcpServer {
       tools: [
         {
           name: 'get_platform_info',
-          description: 'Get information about the current platform and shell',
+          description: 'Get information about the current platform and how commands are executed',
           inputSchema: {
             type: 'object',
             properties: {},
@@ -523,27 +539,19 @@ class SuperShellMcpServer {
    * Handle get_platform_info tool
    */
   private async handleGetPlatformInfo() {
-    const { detectPlatform, getShellSuggestions, getCommonShellLocations } = await import('./utils/platform-utils.js');
-    
+    const { detectPlatform } = await import('./utils/platform-utils.js');
     const platform = detectPlatform();
-    const currentShell = this.commandService.getShell();
-    const shellExecutionEnabled = this.commandService.isShellEnabled();
-    const suggestedShells = getShellSuggestions()[platform];
-    const commonLocations = getCommonShellLocations();
-    
+
     return {
       content: [
         {
           type: 'text',
           text: JSON.stringify({
             platform,
-            currentShell,
-            shellExecutionEnabled,
-            suggestedShells,
-            commonLocations,
-            helpMessage: shellExecutionEnabled
-              ? `Super Shell MCP is running on ${platform} using ${currentShell} with shell parsing enabled.`
-              : `Super Shell MCP is running on ${platform} executing commands without shell parsing.`,
+            shellExecution: false,
+            helpMessage:
+              `Super Shell MCP is running on ${platform}. Commands run directly, never through a shell, so ` +
+              'pipes, redirection, globbing, variables and command substitution are never interpreted.',
           }, null, 2),
         },
       ],
@@ -704,19 +712,9 @@ class SuperShellMcpServer {
 }
 
 // Create and run the server
-const customShellPath = process.env.CUSTOM_SHELL || process.env.SUPER_SHELL_SHELL_PATH;
-const shellModeEnv = process.env.SUPER_SHELL_USE_SHELL || process.env.SUPER_SHELL_ENABLE_SHELL;
 const commandTimeoutEnv = process.env.SUPER_SHELL_COMMAND_TIMEOUT;
 
 const commandExecutionOptions: CommandExecutionOptions = {};
-
-if (customShellPath) {
-  commandExecutionOptions.shell = customShellPath;
-}
-
-if (shellModeEnv !== undefined) {
-  commandExecutionOptions.useShell = /^(1|true|yes|on)$/i.test(shellModeEnv);
-}
 
 if (commandTimeoutEnv !== undefined) {
   const parsedTimeout = Number(commandTimeoutEnv);
@@ -726,10 +724,6 @@ if (commandTimeoutEnv !== undefined) {
 }
 
 const serverOptions: SuperShellMcpServerOptions = {};
-
-if (customShellPath) {
-  serverOptions.shell = customShellPath;
-}
 
 if (Object.keys(commandExecutionOptions).length > 0) {
   serverOptions.commandExecution = commandExecutionOptions;

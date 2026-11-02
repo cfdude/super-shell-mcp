@@ -1,5 +1,5 @@
-const { CommandService, CommandSecurityLevel } = require('../build/services/command-service.js');
-const { detectPlatform, PlatformType } = require('../build/utils/platform-utils.js');
+import { CommandService, CommandSecurityLevel } from '../build/services/command-service.js';
+import { detectPlatform, PlatformType } from '../build/utils/platform-utils.js';
 
 describe('CommandService Platform Tests', () => {
   let commandService;

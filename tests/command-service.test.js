@@ -1,5 +1,4 @@
-const { CommandService, CommandSecurityLevel } = require('../build/services/command-service.js');
-const { getDefaultShell } = require('../build/utils/platform-utils.js');
+import { CommandService, CommandSecurityLevel } from '../build/services/command-service.js';
 
 describe('CommandService', () => {
   let commandService;
@@ -80,10 +79,6 @@ describe('CommandService', () => {
     expect(removedCommand).toBeUndefined();
   });
 
-  test('should disable shell execution by default', () => {
-    expect(commandService.isShellEnabled()).toBe(false);
-  });
-
   test('should execute safe command', async () => {
     // Execute a safe command (echo)
     const result = await commandService.executeCommand('echo', ['test']);
@@ -99,9 +94,9 @@ describe('CommandService', () => {
     expect(result.stdout.trim()).toBe(payload);
   });
 
-  test('should enable shell execution when configured', () => {
-    const shellEnabledService = new CommandService({ useShell: true });
-    expect(shellEnabledService.isShellEnabled()).toBe(true);
+  test('should refuse the removed shell options', () => {
+    expect(() => new CommandService({ useShell: true })).toThrow(/removed in 3\.0\.0/);
+    expect(() => new CommandService({ shell: '/bin/sh' })).toThrow(/removed in 3\.0\.0/);
   });
 
   test('should reject forbidden command', async () => {

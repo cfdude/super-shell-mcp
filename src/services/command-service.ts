@@ -3,7 +3,6 @@ import { promisify } from 'util';
 import { randomUUID } from 'crypto';
 import { EventEmitter } from 'events';
 import * as path from 'path';
-import { getDefaultShell } from '../utils/platform-utils.js';
 import { getPlatformSpecificCommands } from '../utils/command-whitelist-utils.js';
 
 const execFileAsync = promisify(execFile);
@@ -68,22 +67,30 @@ export interface CommandResult {
  * Command service configuration options
  */
 export interface CommandServiceOptions {
-  /** Optional shell path to use when shell execution is enabled */
-  shell?: string;
-  /** Whether to execute commands through a shell (default: false) */
-  useShell?: boolean;
   /** Default timeout for command execution in milliseconds (default: 30000) */
   defaultTimeout?: number;
+}
+
+/**
+ * Options removed in 3.0.0. Commands never run through a shell, so passing one is an
+ * error rather than something silently ignored.
+ */
+const REMOVED_OPTIONS = ['shell', 'useShell'] as const;
+
+function rejectRemovedOptions(options: object): void {
+  for (const name of REMOVED_OPTIONS) {
+    if (Object.prototype.hasOwnProperty.call(options, name)) {
+      throw new Error(
+        `CommandService option '${name}' was removed in 3.0.0: commands never run through a shell.`
+      );
+    }
+  }
 }
 
 /**
  * Service for securely executing shell commands
  */
 export class CommandService extends EventEmitter {
-  /** Shell to use for commands */
-  private shell: string;
-  /** Whether shell parsing is enabled */
-  private useShell: boolean;
   /** Command whitelist */
   private whitelist: Map<string, CommandWhitelistEntry>;
   /** Pending commands awaiting approval */
@@ -97,30 +104,13 @@ export class CommandService extends EventEmitter {
    */
   constructor(options: CommandServiceOptions = {}) {
     super();
-    this.shell = options.shell || getDefaultShell();
-    this.useShell = options.useShell ?? false;
+    rejectRemovedOptions(options);
     this.whitelist = new Map();
     this.pendingCommands = new Map();
     this.defaultTimeout = options.defaultTimeout ?? 30000;
 
     // Initialize with platform-specific commands
     this.initializeDefaultWhitelist();
-  }
-
-  /**
-   * Get the current shell being used
-   * @returns The shell path
-   */
-  public getShell(): string {
-    return this.shell;
-  }
-
-  /**
-   * Whether command execution uses a shell for parsing
-   * @returns True if shell execution is enabled
-   */
-  public isShellEnabled(): boolean {
-    return this.useShell;
   }
 
   /**
@@ -267,10 +257,7 @@ export class CommandService extends EventEmitter {
     // For safe commands, execute immediately
     try {
       const timeout = options.timeout || this.defaultTimeout;
-      const { stdout, stderr } = await execFileAsync(command, args, {
-        timeout,
-        shell: this.useShell ? this.shell : false
-      });
+      const { stdout, stderr } = await execFileAsync(command, args, { timeout });
 
       return { stdout, stderr };
     } catch (error) {
@@ -382,8 +369,7 @@ export class CommandService extends EventEmitter {
     try {
       const { stdout, stderr } = await execFileAsync(
         pendingCommand.command,
-        pendingCommand.args,
-        { shell: this.useShell ? this.shell : false }
+        pendingCommand.args
       );
 
       // Remove from pending queue
