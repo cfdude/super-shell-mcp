@@ -1,0 +1,365 @@
+/**
+ * Native OS approval dialog, for clients that cannot ask the human through MCP form
+ * elicitation (Claude Desktop declares no form elicitation for local servers).
+ *
+ * The dialog belongs to the operating system, not to the MCP connection, so nothing the
+ * model sends can answer it. The prompt is always passed as data (an argv element on
+ * macOS, an environment variable on Windows) to a constant script, and the helper is
+ * started from a fixed absolute path, never from PATH.
+ */
+import { spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from 'child_process';
+import { realpathSync, statSync } from 'fs';
+import * as path from 'path';
+import {
+  APPROVAL_TIMEOUT_MS,
+  PromptTooLargeError,
+  formatApprovalMessage,
+} from './approval.js';
+import { assertTrustedPosixExecutable } from './program-resolver.js';
+import {
+  buildChildEnv,
+  stopChild,
+  track,
+  type ApprovalRequest,
+  type Approver,
+} from './services/command-service.js';
+import { POSIX_TRUSTED_DIRS, windowsSystemRoot } from './utils/platform-utils.js';
+
+/**
+ * Largest message a dialog shows. A macOS dialog cannot scroll, so text past what fits
+ * could hide arguments; a longer message is refused, never truncated.
+ */
+export const MAX_DIALOG_CHARS = 1500;
+export const MAX_DIALOG_LINES = 30;
+
+/** Extra time, past the dialog's own timeout, before the server kills the helper. */
+export const HELPER_GRACE_MS = 5000;
+
+/** Largest stdout or stderr accepted from a helper; past it the helper is stopped. */
+const MAX_HELPER_OUTPUT = 64 * 1024;
+
+const DIALOG_TITLE = 'super-shell-mcp approval';
+
+/** The only value of SUPER_SHELL_NATIVE_APPROVAL that changes anything: it turns the dialog off. */
+const OPT_OUT_VAR = 'SUPER_SHELL_NATIVE_APPROVAL';
+
+export const MAC_HELPER = '/usr/bin/osascript';
+
+/**
+ * AppleScript run by osascript. Constant: the message is `item 1 of argv` and the timeout
+ * in seconds is `item 2 of argv`. Deny is both the default button (Return) and the cancel
+ * button (Escape); cancel makes osascript exit non-zero with error -128.
+ */
+export const MAC_DIALOG_SCRIPT = [
+  'on run argv',
+  `display dialog (item 1 of argv) with title "${DIALOG_TITLE}" buttons {"Deny", "Approve"} ` +
+    'default button "Deny" cancel button "Deny" with icon caution ' +
+    'giving up after ((item 2 of argv) as integer)',
+  'end run',
+].join('\n');
+
+/** What osascript prints, and the only thing it may print, when Approve was clicked. */
+const MAC_APPROVED = 'button returned:Approve, gave up:false';
+
+/** Environment variable carrying the message to the Windows script. */
+export const WINDOWS_PROMPT_VAR = 'SUPER_SHELL_APPROVAL_PROMPT';
+
+/**
+ * PowerShell run on Windows. Constant: the message is read from WINDOWS_PROMPT_VAR. The
+ * second button (No) is the default. Prints APPROVE only when Yes was clicked.
+ * UNVERIFIED: this has not been run on Windows; see SECURITY.md.
+ */
+export const WINDOWS_DIALOG_SCRIPT = [
+  "$ErrorActionPreference = 'Stop'",
+  'Add-Type -AssemblyName System.Windows.Forms',
+  '$answer = [System.Windows.Forms.MessageBox]::Show(' +
+    `$env:${WINDOWS_PROMPT_VAR}, '${DIALOG_TITLE}', ` +
+    '[System.Windows.Forms.MessageBoxButtons]::YesNo, ' +
+    '[System.Windows.Forms.MessageBoxIcon]::Warning, ' +
+    '[System.Windows.Forms.MessageBoxDefaultButton]::Button2)',
+  'if ($answer -eq [System.Windows.Forms.DialogResult]::Yes) ' +
+    "{ [Console]::Out.Write('APPROVE') } else { [Console]::Out.Write('DENY') }",
+].join('\n');
+
+const WINDOWS_APPROVED = 'APPROVE';
+
+/** Thrown when a message is too large to show in full in a dialog. */
+export class DialogTooLargeError extends PromptTooLargeError {}
+
+/** @throws DialogTooLargeError past MAX_DIALOG_CHARS characters or MAX_DIALOG_LINES lines */
+export function assertDialogFits(message: string): void {
+  const lines = message.split('\n').length;
+  if (message.length > MAX_DIALOG_CHARS || lines > MAX_DIALOG_LINES) {
+    throw new DialogTooLargeError(
+      `The approval message is ${message.length} characters and ${lines} lines, too large for ` +
+        `the approval dialog (limit ${MAX_DIALOG_CHARS} characters or ${MAX_DIALOG_LINES} lines), ` +
+        'which cannot scroll. Refusing; split the work into smaller commands.'
+    );
+  }
+}
+
+/** True only when SUPER_SHELL_NATIVE_APPROVAL is exactly `off`. Nothing can turn anything on. */
+export function nativeApprovalDisabled(env: Record<string, string | undefined>): boolean {
+  return env[OPT_OUT_VAR] === 'off';
+}
+
+/** A helper program to run, and the platform whose rules apply to it. */
+export interface HelperInvocation {
+  program: string;
+  args: string[];
+  env: Record<string, string>;
+  platform: string;
+}
+
+/** How a helper ended. */
+export interface HelperOutcome {
+  code: number | null;
+  signal: string | null;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+  /** Set when the helper could not start or misbehaved (for example, too much output). */
+  error?: string;
+}
+
+/** osascript with the constant script; the message and timeout are data after `--`. */
+export function macDialogInvocation(
+  message: string,
+  timeoutMs: number,
+  parentEnv: Record<string, string | undefined> = process.env
+): HelperInvocation {
+  const seconds = Math.max(1, Math.ceil(timeoutMs / 1000));
+  return {
+    program: MAC_HELPER,
+    args: ['-e', MAC_DIALOG_SCRIPT, '--', message, String(seconds)],
+    env: buildChildEnv(POSIX_TRUSTED_DIRS, 'darwin', parentEnv),
+    platform: 'darwin',
+  };
+}
+
+/** Windows PowerShell with the constant script encoded; the message is in an env var. */
+export function windowsDialogInvocation(
+  message: string,
+  parentEnv: Record<string, string | undefined> = process.env
+): HelperInvocation {
+  const root = windowsSystemRoot(parentEnv);
+  const system32 = path.win32.join(root, 'System32');
+  return {
+    program: path.win32.join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    args: [
+      '-NoLogo',
+      '-NoProfile',
+      '-NonInteractive',
+      '-EncodedCommand',
+      Buffer.from(WINDOWS_DIALOG_SCRIPT, 'utf16le').toString('base64'),
+    ],
+    env: { ...buildChildEnv([system32], 'win32', parentEnv), [WINDOWS_PROMPT_VAR]: message },
+    platform: 'win32',
+  };
+}
+
+/**
+ * Whether a helper's outcome is an explicit approval: it exited 0 on its own, with no
+ * error, and printed exactly the approval token. Everything else is a denial.
+ */
+export function isHelperApproval(platform: string, outcome: HelperOutcome): boolean {
+  if (outcome.error !== undefined || outcome.timedOut) return false;
+  if (outcome.code !== 0 || outcome.signal !== null) return false;
+  const expected =
+    platform === 'darwin' ? MAC_APPROVED : platform === 'win32' ? WINDOWS_APPROVED : null;
+  return expected !== null && outcome.stdout.trim() === expected;
+}
+
+/** Process operations, injectable for tests. */
+export interface HelperDeps {
+  spawn: (program: string, args: string[], options: SpawnOptions) => ChildProcess;
+  track: (child: ChildProcess) => void;
+  stop: (child: ChildProcess) => void;
+}
+
+const defaultDeps: HelperDeps = {
+  spawn: (program, args, options) => nodeSpawn(program, args, options),
+  track,
+  stop: (child) => stopChild(child),
+};
+
+/**
+ * Run a helper and collect how it ended. Never rejects: a failure to start is an outcome
+ * with `error` set. The helper is registered with the same child tracking as commands, so
+ * every server shutdown path kills it, and it is killed after `killAfterMs`.
+ *
+ * No shell; stdin closed; on POSIX it leads its own process group. windowsHide is false
+ * on purpose: Windows applies a hidden-window start flag to the first window a process
+ * shows, which for this helper could be the MessageBox itself (unverified on Windows).
+ */
+export function runHelper(
+  invocation: HelperInvocation,
+  killAfterMs: number,
+  deps: HelperDeps = defaultDeps
+): Promise<HelperOutcome> {
+  return new Promise((resolve) => {
+    const isWindows = invocation.platform === 'win32';
+    let child: ChildProcess;
+    try {
+      child = deps.spawn(invocation.program, [...invocation.args], {
+        cwd: isWindows ? windowsSystemRoot(invocation.env) : '/',
+        env: invocation.env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        detached: !isWindows,
+        windowsHide: false,
+      });
+    } catch (error) {
+      resolve({
+        code: null,
+        signal: null,
+        stdout: '',
+        stderr: '',
+        timedOut: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return;
+    }
+    deps.track(child);
+
+    const out: Buffer[] = [];
+    const err: Buffer[] = [];
+    let outBytes = 0;
+    let errBytes = 0;
+    let timedOut = false;
+    let failure: string | undefined;
+    let done = false;
+
+    const stop = () => {
+      try {
+        deps.stop(child);
+      } catch {
+        /* already gone */
+      }
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      stop();
+    }, killAfterMs);
+
+    const finish = (code: number | null, signal: string | null) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      const outcome: HelperOutcome = {
+        code,
+        signal,
+        stdout: Buffer.concat(out).toString('utf8'),
+        stderr: Buffer.concat(err).toString('utf8'),
+        timedOut,
+      };
+      if (failure !== undefined) outcome.error = failure;
+      resolve(outcome);
+    };
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      outBytes += chunk.length;
+      if (outBytes > MAX_HELPER_OUTPUT) {
+        failure ??= 'helper output exceeded the limit';
+        return stop();
+      }
+      out.push(chunk);
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      errBytes += chunk.length;
+      if (errBytes > MAX_HELPER_OUTPUT) {
+        failure ??= 'helper error output exceeded the limit';
+        return stop();
+      }
+      err.push(chunk);
+    });
+    child.on('error', (error: Error) => {
+      failure ??= error.message;
+      finish(null, null);
+    });
+    child.on('close', (code: number | null, signal: string | null) => finish(code, signal));
+  });
+}
+
+/**
+ * Check the helper before each use and return the path to start. On POSIX the helper and
+ * every directory above it must be root-controlled, exactly as for user commands.
+ */
+function defaultVerifyHelper(invocation: HelperInvocation): string {
+  if (invocation.platform === 'win32') {
+    const real = realpathSync.native(invocation.program);
+    if (!statSync(real).isFile() || !real.toLowerCase().endsWith('.exe')) {
+      throw new Error(`Refusing approval helper ${invocation.program}: not an .exe file.`);
+    }
+    return real;
+  }
+  return assertTrustedPosixExecutable(invocation.program, path.dirname(invocation.program));
+}
+
+export interface NativeApproverOptions {
+  /** Platform whose dialog to use (default: this one). */
+  platform?: string;
+  /** Environment read for the opt-out and SystemRoot (default: process.env). */
+  env?: Record<string, string | undefined>;
+  /** How long the human has to answer (default: APPROVAL_TIMEOUT_MS). */
+  timeoutMs?: number;
+  /** Runs the helper (default: runHelper). Injected by tests so no dialog ever appears. */
+  run?: (invocation: HelperInvocation, killAfterMs: number) => Promise<HelperOutcome>;
+  /** Checks the helper and returns the path to start (default: root-ownership checks). */
+  verifyHelper?: (invocation: HelperInvocation) => string;
+  log?: (message: string) => void;
+}
+
+/**
+ * An approver that asks through a native dialog, or null when this platform has none
+ * (anything but macOS and Windows) or SUPER_SHELL_NATIVE_APPROVAL=off.
+ *
+ * Resolves true only on an explicit Approve. Dialogs are shown one at a time; each
+ * request's timeout starts when its dialog is shown. An oversized message or a helper
+ * that fails its trust check rejects, which refuses the command with that reason.
+ */
+export function createNativeApprover(options: NativeApproverOptions = {}): Approver | null {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  if (platform !== 'darwin' && platform !== 'win32') return null;
+  if (nativeApprovalDisabled(env)) return null;
+
+  const timeoutMs = options.timeoutMs ?? APPROVAL_TIMEOUT_MS;
+  const run = options.run ?? ((invocation, killAfterMs) => runHelper(invocation, killAfterMs));
+  const verifyHelper = options.verifyHelper ?? defaultVerifyHelper;
+  const log = options.log ?? (() => {});
+
+  const ask = async (message: string): Promise<boolean> => {
+    const invocation =
+      platform === 'darwin'
+        ? macDialogInvocation(message, timeoutMs, env)
+        : windowsDialogInvocation(message, env);
+    invocation.program = verifyHelper(invocation);
+    const killAfterMs = platform === 'darwin' ? timeoutMs + HELPER_GRACE_MS : timeoutMs;
+
+    let outcome: HelperOutcome;
+    try {
+      outcome = await run(invocation, killAfterMs);
+    } catch (error) {
+      log(`native dialog: denied (helper failed: ${error instanceof Error ? error.message : error})`);
+      return false;
+    }
+    if (isHelperApproval(platform, outcome)) return true;
+    const detail = outcome.timedOut
+      ? 'timed out'
+      : (outcome.error ??
+        `exit ${outcome.code ?? outcome.signal}, stdout ${JSON.stringify(outcome.stdout.trim().slice(0, 80))}, ` +
+          `stderr ${JSON.stringify(outcome.stderr.trim().slice(0, 160))}`);
+    log(`native dialog: denied (${detail})`);
+    return false;
+  };
+
+  let queue: Promise<unknown> = Promise.resolve();
+  return async (request: ApprovalRequest): Promise<boolean> => {
+    // Checked before queueing: an oversized request is refused without showing anything.
+    const message = formatApprovalMessage(request);
+    assertDialogFits(message);
+    const turn = queue.then(() => ask(message));
+    queue = turn.catch(() => undefined);
+    return turn;
+  };
+}
