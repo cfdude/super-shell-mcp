@@ -256,7 +256,10 @@ function checkPosix(command: string, spec: ArgPolicy, args: readonly string[]): 
   return operands;
 }
 
-/** Windows tools take `/X` or `-X`, case-insensitively, and `/X:value` for values. */
+/**
+ * Windows tools take `/X` or `-X`, case-insensitively, and `/X:value` for values.
+ * Every argument, operand or flag, must be free of double quotes and whitespace.
+ */
 function checkWindows(command: string, spec: ArgPolicy, args: readonly string[]): number {
   const prefixes = ['/', '-', ...(spec.extraFlagPrefixes ?? [])];
   const flags = spec.flags.map((f) => f.toUpperCase());
@@ -266,6 +269,12 @@ function checkWindows(command: string, spec: ArgPolicy, args: readonly string[])
   let operands = 0;
 
   for (const arg of args) {
+    // Windows passes one command line, which each program re-parses with its own rules
+    // (not necessarily CommandLineToArgvW). A quote or any whitespace could make the
+    // program see different tokens than the ones checked here, so neither is accepted.
+    if (/["\s]/.test(arg)) {
+      refuse(command, arg, 'on Windows, arguments cannot contain double quotes or whitespace');
+    }
     if (!prefixes.some((p) => arg.startsWith(p))) {
       operands++;
       continue;

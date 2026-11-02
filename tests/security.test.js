@@ -507,7 +507,7 @@ describe('Windows argument syntax (checked as pure logic on every platform)', ()
     for (const f of ['/S', '-s', '/F:list.txt', '-f:list.txt', '/G:pats.txt', '/g:pats.txt', '/D:C:\\']) {
       refused('findstr', [f, 'needle', 'file.txt']);
     }
-    allowed('findstr', ['/I', '-n', '/C:two words', 'file.txt']);
+    allowed('findstr', ['/I', '-n', '/C:needle', 'file.txt']);
   });
 
   test('where: recursive /R refused; whoami takes no operands', () => {
@@ -516,6 +516,30 @@ describe('Windows argument syntax (checked as pure logic on every platform)', ()
     allowed('where', ['/Q', 'notepad']);
     refused('whoami', ['someone']);
     allowed('whoami', ['/user']);
+  });
+
+  test('a double quote in any argument is refused (the program re-parses the command line)', () => {
+    refused('findstr', ['/C:"x" /S', 'file.txt']);
+    refused('findstr', ['needle', 'file"name.txt']);
+    refused('attrib', ['+R', '"file.txt"']);
+  });
+
+  test('whitespace in any argument is refused, so an operand cannot carry a second flag', () => {
+    refused('findstr', ['needle', 'file.txt /S']);
+    refused('findstr', ['needle', 'file.txt\t/S']);
+    refused('where', ['notepad /R', 'C:\\']);
+    refused('findstr', ['/C:two words', 'file.txt']);
+    refused('attrib', ['+R', 'C:\\Program Files\\x.txt']);
+  });
+
+  test('a backslash-quote sequence is refused', () => {
+    refused('findstr', ['needle', 'C:\\dir\\" /S \\"x']);
+    refused('findstr', ['needle', 'a\\"b']);
+  });
+
+  test('POSIX arguments may still contain spaces and quotes (no command line is re-parsed)', () => {
+    const posixCat = defaultCommands(PlatformType.MACOS).find((e) => e.command === 'cat');
+    expect(() => checkArguments(posixCat, ['my "file".txt'])).not.toThrow();
   });
 
   test('attrib: only read-only/archive changes, no /S recursion', () => {
