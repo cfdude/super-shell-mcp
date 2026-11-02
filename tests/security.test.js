@@ -239,12 +239,22 @@ describe('CWE-78: no shell interpretation, ever', () => {
   });
 
   test('no source file passes a shell option to a child process', () => {
-    for (const f of ['../src/services/command-service.ts', '../src/index.ts']) {
+    for (const f of ['../src/services/command-service.ts', '../src/index.ts', '../src/server.ts']) {
       const src = readFileSync(new URL(f, import.meta.url), 'utf8');
       expect(src).not.toMatch(/\bshell\s*:/);
       expect(src).not.toMatch(/(this|options|commandExecution\??)\.useShell/);
       expect(src).not.toMatch(/SUPER_SHELL_SHELL_PATH\s*\|\||CUSTOM_SHELL\s*\|\|/);
     }
+  });
+
+  test('the entry point checks the environment before loading the SDK or the server', () => {
+    const src = readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8');
+    const staticImports = [...src.matchAll(/^\s*import\s[^;]*?from\s+['"]([^'"]+)['"]/gm)].map((m) => m[1]);
+    expect(staticImports.filter((m) => !m.startsWith('node:'))).toEqual([]);
+    const check = src.indexOf('process.exit(1)');
+    const load = src.indexOf("import('./server.js')");
+    expect(check).toBeGreaterThan(-1);
+    expect(load).toBeGreaterThan(check);
   });
 
   test.each([
@@ -670,7 +680,7 @@ describe('release hygiene', () => {
     expect(lock.version).toBe(pkg);
     expect(lock.packages[''].version).toBe(pkg);
     expect(read('../manifest.json').version).toBe(pkg);
-    const src = readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8');
+    const src = readFileSync(new URL('../src/server.ts', import.meta.url), 'utf8');
     expect(src).toContain(`const VERSION = '${pkg}';`);
   });
 
