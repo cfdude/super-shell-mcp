@@ -1,4 +1,4 @@
-import { spawn } from 'child_process';
+import { spawn, type ChildProcess, type SpawnOptions } from 'child_process';
 import {
   CommandSecurityLevel,
   assertNoSpecialFileOperands,
@@ -131,6 +131,45 @@ export function buildChildEnv(
     if (value !== undefined && LOCALE_VALUE.test(value)) env[name] = value;
   }
   return env;
+}
+
+/**
+ * Options for every child. No shell; stdin closed; argv[0] is the bare command name, so
+ * a multi-call binary reached through a link behaves as the command that was authorized.
+ * On POSIX the child leads its own process group (and session), so a stop reaches
+ * anything it started and it has no controlling terminal.
+ */
+export function childSpawnOptions(
+  command: string,
+  cwd: string,
+  env: Record<string, string>,
+  platform: string = process.platform
+): SpawnOptions & { stdio: ['ignore', 'pipe', 'pipe']; detached: boolean } {
+  return {
+    argv0: command,
+    cwd,
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    detached: platform !== 'win32',
+    windowsHide: true,
+  };
+}
+
+/** Stop a child immediately: its whole process group on POSIX, the process on Windows. */
+export function stopChild(
+  child: Pick<ChildProcess, 'pid' | 'kill'>,
+  platform: string = process.platform,
+  killGroup: (pid: number, signal: 'SIGKILL') => void = (pid, signal) => process.kill(pid, signal)
+): void {
+  if (platform !== 'win32' && child.pid !== undefined) {
+    try {
+      killGroup(-child.pid, 'SIGKILL');
+      return;
+    } catch {
+      /* group already gone; fall through to the process itself */
+    }
+  }
+  child.kill('SIGKILL');
 }
 
 /**
@@ -273,9 +312,8 @@ export class CommandService {
   }
 
   /**
-   * Run a resolved program. No shell; constructed environment; stdin closed; output
-   * bounded; time bounded. argv[0] is the bare command name, so a multi-call binary
-   * reached through a link behaves as the command that was authorized.
+   * Run a resolved program with the options from childSpawnOptions, a constructed
+   * environment, bounded output and a bounded run time.
    */
   private run(
     command: string,
@@ -286,13 +324,11 @@ export class CommandService {
   ): Promise<CommandResult> {
     const maxBuffer = this.maxBuffer;
     return new Promise((resolve, reject) => {
-      const child = spawn(program, [...args], {
-        argv0: command,
-        cwd,
-        env: buildChildEnv(this.trustedDirs),
-        stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true,
-      });
+      const child = spawn(
+        program,
+        [...args],
+        childSpawnOptions(command, cwd, buildChildEnv(this.trustedDirs))
+      );
 
       const out: Buffer[] = [];
       const err: Buffer[] = [];
@@ -303,7 +339,7 @@ export class CommandService {
       const stop = (why: string) => {
         if (failure === null) {
           failure = why;
-          child.kill('SIGKILL');
+          stopChild(child);
         }
       };
       const timer = setTimeout(() => stop(`timed out after ${timeout} ms`), timeout);

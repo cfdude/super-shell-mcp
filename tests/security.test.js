@@ -29,6 +29,8 @@ import {
   CommandService,
   CommandSecurityLevel,
   buildChildEnv,
+  childSpawnOptions,
+  stopChild,
 } from '../build/services/command-service.js';
 import { PlatformType } from '../build/utils/platform-utils.js';
 
@@ -672,6 +674,29 @@ describe('execution', () => {
     const r = await outcome(svc.executeCommand('grep', ['x'], { timeout: 5000 }), 3000);
     expect(r.status).toBe('rejected');
     expect(r.error.exitCode).toBe(1);
+  });
+
+  test('POSIX children run in their own process group with stdin closed; Windows does not', () => {
+    const posixOpts = childSpawnOptions('ls', '/tmp', { PATH: '/bin' }, 'darwin');
+    expect(posixOpts.detached).toBe(true);
+    expect(posixOpts.stdio[0]).toBe('ignore');
+    expect(posixOpts).not.toHaveProperty('shell');
+    const winOpts = childSpawnOptions('where', 'C:\\', { PATH: 'C:\\' }, 'win32');
+    expect(winOpts.detached).toBe(false);
+    expect(winOpts.stdio[0]).toBe('ignore');
+  });
+
+  test('stopping a POSIX child kills its whole process group', () => {
+    const killed = [];
+    const child = { pid: 4321, kill: (sig) => killed.push(['child', sig]) };
+    stopChild(child, 'linux', (pid, sig) => killed.push([pid, sig]));
+    expect(killed).toEqual([[-4321, 'SIGKILL']]);
+
+    const winKilled = [];
+    stopChild({ pid: 99, kill: (sig) => winKilled.push(['child', sig]) }, 'win32', () => {
+      throw new Error('must not signal a group on Windows');
+    });
+    expect(winKilled).toEqual([['child', 'SIGKILL']]);
   });
 
   test('the child environment is constructed, not inherited', () => {
