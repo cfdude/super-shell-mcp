@@ -362,6 +362,9 @@ export function checkArguments(entry: CommandPolicyEntry, args: readonly string[
  * POSIX only. Refuse any operand that exists and is a character device, block device,
  * FIFO or socket, following links. Such a file can block forever, never end, or be a
  * terminal. A path that does not exist is left for the program to report.
+ *
+ * The operand is stat'ed exactly as the child will open it: unnormalized, so the kernel
+ * resolves `..` after following any link, relative to the child's working directory.
  */
 export function assertNoSpecialFileOperands(
   entry: CommandPolicyEntry,
@@ -373,7 +376,7 @@ export function assertNoSpecialFileOperands(
     if (operand === '-') continue;
     let st;
     try {
-      st = statSync(path.resolve(cwd, operand));
+      st = statSync(path.isAbsolute(operand) ? operand : `${cwd}/${operand}`);
     } catch {
       continue;
     }

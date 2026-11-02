@@ -663,6 +663,29 @@ describe('execution', () => {
     expect(approver.calls).toHaveLength(0);
   });
 
+  ptest('.. after a symlink is followed as the program sees it, not collapsed', async () => {
+    const d = tmp();
+    symlinkSync('/dev/fd', join(d, 'L'));
+    const svc = new CommandService();
+    const r = await outcome(svc.executeCommand('wc', [`${d}/L/../zero`], { timeout: 1500 }), 3000);
+    expectRefused(r, /special file/);
+  });
+
+  ptest('the special-file check runs again after approval, just before the program starts', async () => {
+    const d = tmp();
+    const f = join(d, 'swap');
+    writeFileSync(f, 'regular\n');
+    const svc = new CommandService({
+      approver: async () => {
+        rmSync(f);
+        execFileSync('/usr/bin/mkfifo', [f]);
+        return true;
+      },
+    });
+    const r = await outcome(svc.executeCommand('cat', [f], { timeout: 1500 }), 3000);
+    expectRefused(r, /special file/);
+  });
+
   ptest('a path that does not exist still reaches the program', async () => {
     const svc = new CommandService();
     const r = await outcome(svc.executeCommand('ls', [join(tmp(), 'missing')]));
