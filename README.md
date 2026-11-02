@@ -4,7 +4,7 @@
 
 [![smithery badge](https://smithery.ai/badge/@cfdude/super-shell-mcp)](https://smithery.ai/package/@cfdude/super-shell-mcp)
 
-An MCP (Model Context Protocol) server for running a fixed set of commands across multiple platforms (Windows, macOS, Linux). Programs run directly, never through a shell, and only with arguments their policy allows. Commands that can change or reveal files run only after you approve them in your MCP client.
+An MCP (Model Context Protocol) server for running a fixed set of commands across multiple platforms (Windows, macOS, Linux). Programs run directly, never through a shell, and only with arguments their policy allows. Commands that change files or print their contents run only after you approve them in your MCP client. Safe commands such as `ls` and `wc` run without approval and can reveal file names, sizes and counts for any path the server's user can reach.
 
 > **3.0.0 is a breaking security release.** Shell execution, the whitelist-editing tools and the approval tools are gone, and the server refuses to start if a removed shell variable is still set. See [Upgrading to 3.0](#upgrading-to-30) and [SECURITY.md](SECURITY.md).
 
@@ -259,18 +259,20 @@ The policy is built into the server, chosen by platform at startup, and fixed fo
 1. **Bare name.** No `/`, `\`, `:` or NUL, and not empty.
 2. **In the policy.** Unknown commands are refused.
 3. **Not forbidden.**
-4. **Arguments allowed.** Every flag must be on the command's list. Short flags may be combined only if every letter is allowed (`-la`). A value-taking flag's value must match its pattern (`-n 5`, `-n5`). Long options must match exactly. `--` ends option parsing. GNU-style permutation is accounted for, so a flag after an operand is still checked. A command without an argument list accepts no arguments. **A disallowed argument is refused outright. It is never sent for approval.**
-5. **Program resolved.** The name is looked up only in the trusted system directories (`/bin`, `/usr/bin`, `/usr/sbin`, `/sbin`, or `%SystemRoot%\System32` on Windows). On macOS and Linux, the resolved file and every directory above it must be owned by root and not writable by anyone else. User-writable locations such as `/usr/local/bin` or `/opt/homebrew/bin` are never used.
-6. **Approved, if required.** See [Approval](#approval).
+4. **Arguments allowed.** Every flag must be on the command's list. Short flags may be combined only if every letter is allowed (`-la`). A value-taking flag's value must match its pattern (`-n 5`, `-n5`). Long options must match exactly. `--` ends option parsing. GNU-style permutation is accounted for, so a flag after an operand is still checked. A command without an argument list accepts no arguments. `head` and `tail` refuse operands starting with `+`. **A disallowed argument is refused outright. It is never sent for approval.**
+5. **No special files** (macOS/Linux). An operand that exists and is a device, FIFO or socket, directly or through a link, is refused. A path that doesn't exist is passed through, and the program reports it. `echo` is exempt because its operands are text.
+6. **Program resolved.** The name is looked up only in the trusted system directories (`/bin`, `/usr/bin`, `/usr/sbin`, `/sbin`, or `%SystemRoot%\System32` on Windows). On macOS and Linux, the resolved file and every directory above it must be owned by root (uid 0) and must not be world-writable. It may be group-writable only if its group is gid 0. User-owned locations such as `/usr/local/bin` or `/opt/homebrew/bin` are never used.
+7. **Capacity.** At most 4 commands run at once, counting those waiting for approval. Further calls are refused, not queued.
+8. **Approved, if required.** See [Approval](#approval).
 
-The program then runs with no shell, a minimal constructed environment (`PATH` set to the trusted directories), stdin closed, a timeout and an output limit.
+The program then runs with no shell, a minimal constructed environment (`PATH` set to the trusted directories), stdin closed, a timeout and an output limit. On macOS and Linux each command runs in its own process group. On a timeout, on output overflow, or whenever the server stops, the process group is killed.
 
 ### Approval
 
 A `requires_approval` command runs only when **both** of these hold:
 
 - the connected MCP client declared the **`elicitation`** capability, and
-- the human ticks "Run this command" and accepts in the client's prompt. The prompt shows the exact program path, every argument and the working directory.
+- the human ticks "Run this command" and accepts in the client's prompt. The prompt shows the exact program path, the working directory, and each argument on its own numbered line with its length. A prompt over 8000 characters is refused rather than truncated.
 
 If the client has no elicitation support, or the human declines, cancels, accepts without ticking the box, or doesn't answer within 10 minutes, the command is refused and nothing runs. The model has no tool for approving anything, and `sampling` is never treated as approval. If your client doesn't support elicitation, approval-gated commands are unavailable but safe commands still work.
 
@@ -287,8 +289,8 @@ Use `get_policy` for the full argument lists. Recursion is not allowed for any d
 | `pwd` | Safe | none, no operands |
 | `wc` | Safe | `-l -w -c -m` |
 | `cat` | Requires approval | `-n -b -s` |
-| `head` | Requires approval | `-n N`, `-c N` |
-| `tail` | Requires approval | `-n N`, `-c N` (no follow mode) |
+| `head` | Requires approval | `-n N`, `-c N` (no `+` operands) |
+| `tail` | Requires approval | `-n N`, `-c N` (no follow mode, no `+` operands) |
 | `grep` | Requires approval | `-i -n -v -c -l -L -w -x -E -F -h -H -o -q -s`, `-A/-B/-C/-m N`, `-e PATTERN` (no `-r`, `-R`, `-d`, `-f`) |
 | `mv` | Requires approval | `-n -v` |
 | `cp` | Requires approval | `-n -p -v` (no recursion) |
@@ -302,6 +304,8 @@ Use `get_policy` for the full argument lists. Recursion is not allowed for any d
 ### Windows
 
 Only real executables in `System32` are offered. cmd.exe builtins (`dir`, `type`, `cd`, `ver`, `echo`, `copy`, `move`, `rename`, `mkdir`, `rmdir`) can't run without a shell, so they are not available. Flags accept `/` or `-` and are case-insensitive.
+
+Windows passes a program one command line, which the program re-parses itself, so Windows arguments are restricted further. No argument may contain a double quote, whitespace, a doubled backslash (UNC `\\server\share`, `\\?\` and `\\.\` paths) or an `\??\` prefix. Operands may not contain `/`, and flags may not contain a second `/`. As a result, Windows paths with spaces can't be passed.
 
 | Command | Level | Allowed flags |
 |---|---|---|

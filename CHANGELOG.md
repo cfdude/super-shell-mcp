@@ -14,6 +14,13 @@ This is a breaking security release. Upgrade from any 2.x version.
 - **CWE-862 (missing authorization).** The model could promote a FORBIDDEN command to SAFE (`add_to_whitelist`, `update_security_level`), remove entries, and approve its own queued requests (`approve_command`). These tools are removed, and the policy is now immutable. Approval now happens through MCP elicitation, which asks the human.
 - **CWE-78 (OS command injection).** The opt-in shell mode passed arguments to a shell for interpretation. Shell execution is removed entirely.
 - Program resolution is hardened and re-checked after approval. Children get a constructed environment, closed stdin, a timeout and an output limit.
+- Further hardening of arguments and execution:
+  - Operands that are devices, FIFOs or sockets are refused on POSIX.
+  - `head`/`tail` refuse `+`-prefixed operands.
+  - Windows arguments refuse quotes, whitespace, embedded `/`, and UNC/device paths.
+  - POSIX children run in their own process group, which is killed on timeout, on overflow, and when the server stops.
+  - At most 4 commands run at once.
+  - Approval prompts list each argument with its length, and an oversized prompt is refused.
 
 ### Breaking changes
 - Removed MCP tools: `get_whitelist`, `add_to_whitelist`, `update_security_level`, `remove_from_whitelist`, `get_pending_commands`, `approve_command`, `deny_command`.
@@ -33,6 +40,7 @@ This is a breaking security release. Upgrade from any 2.x version.
 - `SECURITY.md` with the reporting process and known limits.
 
 ### Fixed
+- The startup environment check now runs before the SDK loads: `build/index.js` is a small bootstrap that imports the server only after the check passes.
 - The test suite now runs against the compiled server. It previously ran against a hand-written mock (`jest.setup.cjs`), so it never exercised shipped code. `npm test` now builds first and runs Jest with `--experimental-vm-modules`.
 
 ## [2.0.15] - 2025-09-17
