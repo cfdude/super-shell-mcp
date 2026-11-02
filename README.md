@@ -260,19 +260,19 @@ The policy is built into the server, chosen by platform at startup, and fixed fo
 2. **In the policy.** Unknown commands are refused.
 3. **Not forbidden.**
 4. **Arguments allowed.** Every flag must be on the command's list. Short flags may be combined only if every letter is allowed (`-la`). A value-taking flag's value must match its pattern (`-n 5`, `-n5`). Long options must match exactly. `--` ends option parsing. GNU-style permutation is accounted for, so a flag after an operand is still checked. A command without an argument list accepts no arguments. `head` and `tail` refuse operands starting with `+`. **A disallowed argument is refused outright. It is never sent for approval.**
-5. **No special files** (macOS/Linux). An operand that exists and is a device, FIFO or socket, directly or through a link, is refused. A path that doesn't exist is passed through, and the program reports it. `echo` is exempt because its operands are text.
+5. **No special files** (macOS/Linux). An operand that exists and is a device, FIFO or socket, directly or through a link, is refused. The operand is checked exactly as the program will open it, and checked again right before the program starts. A path that doesn't exist is passed through, and the program reports it. `echo` is exempt because its operands are text.
 6. **Program resolved.** The name is looked up only in the trusted system directories (`/bin`, `/usr/bin`, `/usr/sbin`, `/sbin`, or `%SystemRoot%\System32` on Windows). On macOS and Linux, the resolved file and every directory above it must be owned by root (uid 0) and must not be world-writable. It may be group-writable only if its group is gid 0. User-owned locations such as `/usr/local/bin` or `/opt/homebrew/bin` are never used.
 7. **Capacity.** At most 4 commands run at once, counting those waiting for approval. Further calls are refused, not queued.
 8. **Approved, if required.** See [Approval](#approval).
 
-The program then runs with no shell, a minimal constructed environment (`PATH` set to the trusted directories), stdin closed, a timeout and an output limit. On macOS and Linux each command runs in its own process group. On a timeout, on output overflow, or whenever the server stops, the process group is killed.
+The program then runs with no shell, a minimal constructed environment (`PATH` set to the trusted directories), stdin closed, a timeout and an output limit. On macOS and Linux each command runs in its own process group, and the group is killed on a timeout or output overflow. It is also killed when the server stops gracefully: a normal exit, SIGINT, SIGTERM or SIGHUP, or the client closing the connection. If the server itself is killed with SIGKILL, it gets no chance to clean up, so a running command can outlive it until that command finishes on its own.
 
 ### Approval
 
 A `requires_approval` command runs only when **both** of these hold:
 
 - the connected MCP client declared the **`elicitation`** capability, and
-- the human ticks "Run this command" and accepts in the client's prompt. The prompt shows the exact program path, the working directory, and each argument on its own numbered line with its length. A prompt over 8000 characters is refused rather than truncated.
+- the human ticks "Run this command" and accepts in the client's prompt. The prompt shows the exact program path, the working directory, and each argument on its own numbered line with its length. Non-printable characters and characters that Markdown or HTML would interpret are shown as `\uXXXX` escapes. A prompt over 8000 characters is refused rather than truncated.
 
 If the client has no elicitation support, or the human declines, cancels, accepts without ticking the box, or doesn't answer within 10 minutes, the command is refused and nothing runs. The model has no tool for approving anything, and `sampling` is never treated as approval. If your client doesn't support elicitation, approval-gated commands are unavailable but safe commands still work.
 
@@ -305,7 +305,7 @@ Use `get_policy` for the full argument lists. Recursion is not allowed for any d
 
 Only real executables in `System32` are offered. cmd.exe builtins (`dir`, `type`, `cd`, `ver`, `echo`, `copy`, `move`, `rename`, `mkdir`, `rmdir`) can't run without a shell, so they are not available. Flags accept `/` or `-` and are case-insensitive.
 
-Windows passes a program one command line, which the program re-parses itself, so Windows arguments are restricted further. No argument may contain a double quote, whitespace, a doubled backslash (UNC `\\server\share`, `\\?\` and `\\.\` paths) or an `\??\` prefix. Operands may not contain `/`, and flags may not contain a second `/`. As a result, Windows paths with spaces can't be passed.
+Windows passes a program one command line, which the program re-parses itself, so Windows arguments are restricted further. No argument may contain a double quote, whitespace, a doubled backslash (UNC `\\server\share`, `\\?\` and `\\.\` paths) or an `\??\` prefix. Operands may not contain `/`, and flags may not contain a second `/`. Operands naming a reserved device (`CON`, `NUL`, `COM1`, `LPT1`, `nul.txt`, ...) are refused. As a result, Windows paths with spaces can't be passed.
 
 | Command | Level | Allowed flags |
 |---|---|---|
