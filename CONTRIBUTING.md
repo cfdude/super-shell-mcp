@@ -22,6 +22,17 @@ git checkout -b feature/your-feature-name
 ```
 
 
+## 🧪 Running the tests
+
+- `npm test` builds, then runs the default suite. It never shows a dialog: every server
+  it starts sets `SUPER_SHELL_NATIVE_APPROVAL=off`, and native-approval tests inject a
+  fake helper runner.
+- `npm run test:real-dialog` (macOS only) shows one real approval dialog for about one
+  second. Don't click it: the test proves the helper starts, its output is parsed, and an
+  unanswered dialog denies. Run it whenever `src/native-approval.ts` or the approval chain
+  in `src/approval.ts` changes. It lives in `tests/real/`, which `npm test` ignores.
+- `npm run lint` must also pass.
+
 🚀 Submitting a Pull Request
 
 Once you’re ready to share your changes:

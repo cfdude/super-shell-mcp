@@ -21,7 +21,8 @@
     "dev": "ts-node --esm src/index.ts",
     "lint": "eslint .",
     "test": "npm run build && node --experimental-vm-modules node_modules/jest/bin/jest.js --config=jest.config.cjs",
-    "test:quiet": "npm run build && node --experimental-vm-modules node_modules/jest/bin/jest.js --config=jest.config.cjs --silent"
+    "test:quiet": "npm run build && node --experimental-vm-modules node_modules/jest/bin/jest.js --config=jest.config.cjs --silent",
+    "test:real-dialog": "npm run build && SUPER_SHELL_REAL_DIALOG=1 node --experimental-vm-modules node_modules/jest/bin/jest.js --config=jest.real-dialog.config.cjs"
   },
   "keywords": [
     "mcp",
