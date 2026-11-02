@@ -36,7 +36,7 @@ export function assertBareName(command: string): void {
  * world-writable, and must not be group-writable unless the group is root's. Otherwise
  * someone other than root could replace what runs.
  */
-function assertRootControlled(p: string, what: string): void {
+export function assertRootControlled(p: string, what: string): void {
   let current = p;
   for (;;) {
     const st = statSync(current);
@@ -57,6 +57,24 @@ function assertRootControlled(p: string, what: string): void {
     if (parent === current) return;
     current = parent;
   }
+}
+
+/**
+ * POSIX only. The real path of `candidate`, a file inside `dir`, once both `dir` and
+ * that real file pass assertRootControlled and the file is executable. realpath resolves
+ * each link from its real parent, so the checks apply to the file that will actually
+ * run, not to the link that pointed at it.
+ */
+export function assertTrustedPosixExecutable(candidate: string, dir: string): string {
+  const real = realpathSync.native(candidate);
+  assertRootControlled(realpathSync.native(dir), `trusted directory ${dir}`);
+  assertRootControlled(real, `program ${real} (found at ${candidate})`);
+  try {
+    accessSync(real, constants.X_OK);
+  } catch {
+    throw new ProgramResolutionError(`Refusing ${real}: it is not executable.`);
+  }
+  return real;
 }
 
 /**
@@ -83,24 +101,15 @@ export function resolveProgram(
     }
     if (!st.isFile()) continue;
 
-    // realpath resolves each link from its real parent, so the checks below apply to
-    // the file that will actually run, not to the link that pointed at it.
-    const real = realpathSync.native(candidate);
     if (isWindows) {
+      const real = realpathSync.native(candidate);
       if (!real.toLowerCase().endsWith('.exe')) {
         throw new ProgramResolutionError(`Refusing ${candidate}: it does not resolve to an .exe.`);
       }
       // Ownership and mode checks are POSIX-only; see SECURITY.md.
-    } else {
-      assertRootControlled(realpathSync.native(dir), `trusted directory ${dir}`);
-      assertRootControlled(real, `program ${real} (found at ${candidate})`);
-      try {
-        accessSync(real, constants.X_OK);
-      } catch {
-        throw new ProgramResolutionError(`Refusing ${real}: it is not executable.`);
-      }
+      return { program: real, resolvedFrom: candidate };
     }
-    return { program: real, resolvedFrom: candidate };
+    return { program: assertTrustedPosixExecutable(candidate, dir), resolvedFrom: candidate };
   }
 
   throw new ProgramResolutionError(

@@ -197,7 +197,11 @@ export function stopAllChildren(): void {
   liveChildren.clear();
 }
 
-function track(child: ChildProcess): void {
+/**
+ * Register a running child so every shutdown path (exit, signals, transport close) stops
+ * it. Every process this server starts, approval helpers included, goes through here.
+ */
+export function track(child: ChildProcess): void {
   if (!exitHookInstalled) {
     // 'exit' handlers run synchronously, and process.kill is synchronous.
     process.on('exit', stopAllChildren);
