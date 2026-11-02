@@ -279,6 +279,23 @@ function checkPosix(command: string, spec: ArgPolicy, args: readonly string[]): 
   return operands;
 }
 
+/** Windows reserved device names, including the superscript-digit COM/LPT forms. */
+const WINDOWS_RESERVED_NAME =
+  /^(CON|PRN|AUX|NUL|COM[0-9\u00b9\u00b2\u00b3]|LPT[0-9\u00b9\u00b2\u00b3]|CONIN\$|CONOUT\$|CLOCK\$)$/i;
+
+/**
+ * True if any path component (split on `\` and `:`, which also covers drive-relative
+ * and stream forms) names a reserved device once its extension and trailing dots or
+ * spaces are ignored, as Windows does: `nul.txt`, `con.` and `C:\x\COM1.log` all open
+ * a device.
+ */
+export function isWindowsReservedName(operand: string): boolean {
+  return operand.split(/[\\:]/).some((segment) => {
+    const base = segment.split('.')[0].replace(/[ .]+$/, '');
+    return WINDOWS_RESERVED_NAME.test(base);
+  });
+}
+
 /**
  * Windows tools take `/X` or `-X`, case-insensitively, and `/X:value` for values.
  * Every argument, operand or flag, must be free of double quotes and whitespace.
@@ -309,6 +326,9 @@ function checkWindows(command: string, spec: ArgPolicy, args: readonly string[])
     if (!prefixes.some((p) => arg.startsWith(p))) {
       if (arg.includes('/')) {
         refuse(command, arg, "on Windows, operands cannot contain '/' (use '\\' in paths)");
+      }
+      if (isWindowsReservedName(arg)) {
+        refuse(command, arg, 'it names a reserved Windows device (CON, NUL, COM1, ...)');
       }
       operands.push(arg);
       continue;

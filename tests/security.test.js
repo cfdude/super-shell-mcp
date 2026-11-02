@@ -596,6 +596,21 @@ describe('Windows argument syntax (checked as pure logic on every platform)', ()
     allowed('where', ['C:\\Windows:notepad']);
   });
 
+  test('reserved device names are refused as operands, however they are dressed up', () => {
+    for (const name of [
+      'NUL', 'nul', 'Con', 'PRN', 'aux', 'COM1', 'com9', 'COM0', 'LPT1', 'lpt0',
+      'CONIN$', 'conout$', 'CLOCK$', 'COM\u00b9', 'LPT\u00b2', 'COM\u00b3',
+      'nul.txt', 'NUL.tar.gz', 'con.', 'aux...', 'nul.txt.', 'C:\\dir\\nul', 'C:\\dir\\COM1.log',
+      'C:nul', 'file.txt:nul', 'dir\\aux.c',
+    ]) {
+      refused('findstr', ['needle', name]);
+    }
+    refused('attrib', ['+R', 'C:\\x\\lpt3.txt']);
+    for (const ok of ['null', 'console.txt', 'COM10', 'LPT', 'nulls.txt', 'C:\\dir\\aux2', 'CONIN']) {
+      allowed('findstr', ['needle', ok]);
+    }
+  });
+
   test('a backslash-quote sequence is refused', () => {
     refused('findstr', ['needle', 'C:\\dir\\" /S \\"x']);
     refused('findstr', ['needle', 'a\\"b']);
