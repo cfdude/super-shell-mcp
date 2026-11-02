@@ -801,37 +801,45 @@ describe('children never outlive the server', () => {
     });
     const client = new Client({ name: 'orphan-test', version: '0.0.0' }, { capabilities: {} });
     await client.connect(transport);
+    // Aborted in cleanup, so the SDK's per-request timeout timer does not outlive the test.
+    const call = new globalThis.AbortController();
     client
-      .callTool({ name: 'execute_command', arguments: { command: 'wc', args: ['-l', sparse] } })
+      .callTool(
+        { name: 'execute_command', arguments: { command: 'wc', args: ['-l', sparse] } },
+        undefined,
+        { signal: call.signal }
+      )
       .catch(() => {});
     const wcPid = await until(() => findWc(sparse), 5000);
-    return { client, transport, wcPid };
+    return { client, transport, wcPid, call };
   }
 
   test.each(['SIGTERM', 'SIGINT', 'SIGHUP'])(
     'the running child is killed when the server receives %s',
     async (signal) => {
       if (!POSIX) return;
-      const { client, transport, wcPid } = await startLongWc();
+      const { client, transport, wcPid, call } = await startLongWc();
       try {
         expect(wcPid).toBeTruthy();
         process.kill(transport.pid, signal);
         expect(await until(() => !alive(wcPid), 5000)).toBe(true);
       } finally {
         if (wcPid && alive(wcPid)) process.kill(wcPid, 'SIGKILL');
+        call.abort();
         await client.close().catch(() => {});
       }
     }
   );
 
   ptest('the running child is killed when the client closes the connection', async () => {
-    const { client, wcPid } = await startLongWc();
+    const { client, wcPid, call } = await startLongWc();
     try {
       expect(wcPid).toBeTruthy();
       await client.close();
       expect(await until(() => !alive(wcPid), 5000)).toBe(true);
     } finally {
       if (wcPid && alive(wcPid)) process.kill(wcPid, 'SIGKILL');
+      call.abort();
     }
   });
 });
