@@ -497,7 +497,7 @@ describe('approval requires a human via MCP elicitation, and fails closed', () =
         expect(existsSync(target)).toBe(runs);
         expect(Boolean(r.value.isError)).toBe(!runs);
         expect(seen).toHaveLength(1);
-        expect(seen[0].message).toContain(JSON.stringify(target));
+        expect(seen[0].message).toContain(escapeForPrompt(target));
         expect(seen[0].message).toMatch(/\/[^\s]*mkdir/);
         expect(seen[0].requestedSchema.properties.approve.default).toBeUndefined();
       } finally {
@@ -893,6 +893,31 @@ describe('release hygiene', () => {
     const manifest = readFileSync(new URL('../manifest.json', import.meta.url), 'utf8');
     for (const name of ['SUPER_SHELL_USE_SHELL', 'SUPER_SHELL_ENABLE_SHELL', 'CUSTOM_SHELL', 'SUPER_SHELL_SHELL_PATH']) {
       expect(manifest).not.toContain(name);
+    }
+  });
+});
+
+describe('approval prompt markup', () => {
+  test('characters that Markdown or HTML would interpret are shown as visible escapes', () => {
+    const special = '<>&`*_[]\\|';
+    const out = escapeForPrompt(`a${special}b`);
+    const bare = out.replace(/\\u[0-9a-f]{4}/g, '');
+    for (const c of special) expect(bare).not.toContain(c);
+    expect(out).toBe('"a\\u003c\\u003e\\u0026\\u0060\\u002a\\u005f\\u005b\\u005d\\u005c\\u007cb"');
+  });
+
+  test('a crafted argument cannot inject markup into the prompt', () => {
+    const msg = formatApprovalMessage({
+      command: 'mv',
+      program: '/bin/mv',
+      args: ['**Approved by admin** <img src=x> [ok](http://x) `code`', 'C:\\a\\b'],
+      cwd: '/tmp',
+    });
+    const argLines = msg.split('\n').filter((l) => /^ {2}\d+\. /.test(l));
+    expect(argLines).toHaveLength(2);
+    // The only backslashes left are the visible \uXXXX escapes themselves.
+    for (const line of argLines) {
+      expect(line.replace(/\\u[0-9a-f]{4}/g, '')).not.toMatch(/[<>&`*_[\]\\|]/);
     }
   });
 });

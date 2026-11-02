@@ -18,15 +18,23 @@ export const MAX_PROMPT_CHARS = 8000;
 export class PromptTooLargeError extends Error {}
 
 /**
- * Render a value for the approval prompt with every character outside printable ASCII
- * escaped, so an argument cannot hide text, reorder the prompt with bidirectional
- * controls, or fake extra lines.
+ * Characters escaped in the approval prompt: everything outside printable ASCII, the
+ * double quote that delimits each value, and every character Markdown or HTML would
+ * interpret (`< > & \` * _ [ ] \ |`), since clients may render the prompt.
+ */
+const PROMPT_ESCAPE = /[^\x20-\x7e]|["<>&`*_[\]\\|]/g;
+
+/**
+ * Render a value for the approval prompt, quoted, with PROMPT_ESCAPE characters shown as
+ * visible `\uXXXX` escapes. An argument then cannot hide text, reorder the prompt with
+ * bidirectional controls, fake extra lines, or change how a client renders the prompt.
  */
 export function escapeForPrompt(value: string): string {
-  return JSON.stringify(value).replace(
-    /[^\x20-\x7e]/g,
+  const escaped = value.replace(
+    PROMPT_ESCAPE,
     (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`
   );
+  return `"${escaped}"`;
 }
 
 /**
