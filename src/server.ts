@@ -11,10 +11,15 @@ import {
   McpError,
 } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
+import * as os from 'os';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
 import { createElicitationApprover } from './approval.js';
-import { CommandExecutionError, CommandService } from './services/command-service.js';
+import {
+  CommandExecutionError,
+  CommandService,
+  stopAllChildren,
+} from './services/command-service.js';
 import { detectPlatform } from './utils/platform-utils.js';
 import { getLogger } from './utils/logger.js';
 
@@ -63,12 +68,30 @@ class SuperShellMcpServer {
       console.error('[MCP Error]', error);
     };
 
-    process.on('SIGINT', async () => {
-      logger.info('Received SIGINT signal, shutting down');
-      await this.server.close();
+    this.installShutdownHandlers();
+  }
+
+  /**
+   * However the server stops, running children are killed first. They run in their own
+   * process groups, so without this they would outlive the server and its timeouts.
+   */
+  private installShutdownHandlers(): void {
+    let stopping = false;
+    const shutdown = (reason: string, code: number) => {
+      if (stopping) return;
+      stopping = true;
+      stopAllChildren();
+      logger.info(`Shutting down: ${reason}`);
       logger.close();
-      process.exit(0);
-    });
+      process.exit(code);
+    };
+
+    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
+      process.on(signal, () => shutdown(`received ${signal}`, 128 + os.constants.signals[signal]));
+    }
+    this.server.onclose = () => shutdown('transport closed', 0);
+    process.stdin.on('end', () => shutdown('stdin closed', 0));
+    process.stdin.on('close', () => shutdown('stdin closed', 0));
   }
 
   private tools() {

@@ -178,6 +178,36 @@ export function stopChild(
 }
 
 /**
+ * Children currently running, across every CommandService in this process. POSIX
+ * children lead their own process groups, so they would survive the server; everything
+ * here is stopped when the process exits or shuts down.
+ */
+const liveChildren = new Set<ChildProcess>();
+let exitHookInstalled = false;
+
+/** Stop every running child (and, on POSIX, its process group). Safe to call repeatedly. */
+export function stopAllChildren(): void {
+  for (const child of liveChildren) {
+    try {
+      stopChild(child);
+    } catch {
+      /* already gone */
+    }
+  }
+  liveChildren.clear();
+}
+
+function track(child: ChildProcess): void {
+  if (!exitHookInstalled) {
+    // 'exit' handlers run synchronously, and process.kill is synchronous.
+    process.on('exit', stopAllChildren);
+    exitHookInstalled = true;
+  }
+  liveChildren.add(child);
+  child.once('close', () => liveChildren.delete(child));
+}
+
+/**
  * Service for executing allowlisted commands.
  *
  * The policy is built once, from the built-in defaults, and frozen. Nothing reachable
@@ -359,6 +389,7 @@ export class CommandService {
         [...args],
         childSpawnOptions(command, cwd, buildChildEnv(this.trustedDirs))
       );
+      track(child);
 
       const out: Buffer[] = [];
       const err: Buffer[] = [];

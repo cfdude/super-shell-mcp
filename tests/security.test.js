@@ -720,6 +720,79 @@ describe('execution', () => {
   });
 });
 
+describe('children never outlive the server', () => {
+  /** pid of a running `wc -l <file>`, found by its unique operand. */
+  function findWc(file) {
+    const out = execFileSync('/bin/ps', ['-axo', 'pid=,command='], { encoding: 'utf8' });
+    const line = out.split('\n').find((l) => l.includes(file) && /\bwc\b/.test(l));
+    return line ? Number(line.trim().split(/\s+/)[0]) : null;
+  }
+  const alive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const until = async (fn, ms) => {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      const v = fn();
+      if (v) return v;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    return fn();
+  };
+
+  async function startLongWc() {
+    const d = tmp();
+    const sparse = join(d, 'huge-sparse');
+    writeFileSync(sparse, '');
+    truncateSync(sparse, 4 * 1024 ** 4); // 4 TiB, sparse: takes far longer than the test
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [SERVER],
+      env: { PATH: process.env.PATH ?? '', SUPER_SHELL_COMMAND_TIMEOUT: '600000' },
+      stderr: 'pipe',
+    });
+    const client = new Client({ name: 'orphan-test', version: '0.0.0' }, { capabilities: {} });
+    await client.connect(transport);
+    client
+      .callTool({ name: 'execute_command', arguments: { command: 'wc', args: ['-l', sparse] } })
+      .catch(() => {});
+    const wcPid = await until(() => findWc(sparse), 5000);
+    return { client, transport, wcPid };
+  }
+
+  test.each(['SIGTERM', 'SIGINT', 'SIGHUP'])(
+    'the running child is killed when the server receives %s',
+    async (signal) => {
+      if (!POSIX) return;
+      const { client, transport, wcPid } = await startLongWc();
+      try {
+        expect(wcPid).toBeTruthy();
+        process.kill(transport.pid, signal);
+        expect(await until(() => !alive(wcPid), 5000)).toBe(true);
+      } finally {
+        if (wcPid && alive(wcPid)) process.kill(wcPid, 'SIGKILL');
+        await client.close().catch(() => {});
+      }
+    }
+  );
+
+  ptest('the running child is killed when the client closes the connection', async () => {
+    const { client, wcPid } = await startLongWc();
+    try {
+      expect(wcPid).toBeTruthy();
+      await client.close();
+      expect(await until(() => !alive(wcPid), 5000)).toBe(true);
+    } finally {
+      if (wcPid && alive(wcPid)) process.kill(wcPid, 'SIGKILL');
+    }
+  });
+});
+
 describe('bounded concurrency', () => {
   ptest('at most 4 commands run at once; further calls are refused, not queued', async () => {
     const d = tmp();
