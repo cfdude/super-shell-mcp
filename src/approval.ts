@@ -9,6 +9,15 @@ import {
 export const APPROVAL_TIMEOUT_MS = 10 * 60 * 1000;
 
 /**
+ * Largest approval prompt, in characters. A longer one is refused, never truncated: a
+ * human cannot meaningfully review it, and a client might cut it off.
+ */
+export const MAX_PROMPT_CHARS = 8000;
+
+/** Thrown when a command's approval prompt would exceed MAX_PROMPT_CHARS. */
+export class PromptTooLargeError extends Error {}
+
+/**
  * Render a value for the approval prompt with every character outside printable ASCII
  * escaped, so an argument cannot hide text, reorder the prompt with bidirectional
  * controls, or fake extra lines.
@@ -20,7 +29,11 @@ export function escapeForPrompt(value: string): string {
   );
 }
 
-/** The exact text a human sees when asked to approve a command. */
+/**
+ * The exact text a human sees when asked to approve a command. Each argument gets its own
+ * numbered line with its length, so padding or look-alike arguments stand out.
+ * @throws PromptTooLargeError when the prompt would exceed MAX_PROMPT_CHARS
+ */
 export function formatApprovalMessage(request: ApprovalRequest): string {
   const lines = [
     'super-shell-mcp is asking to run a command that requires your approval.',
@@ -31,14 +44,29 @@ export function formatApprovalMessage(request: ApprovalRequest): string {
   if (request.resolvedFrom && request.resolvedFrom !== request.program) {
     lines.push(`Found at:   ${escapeForPrompt(request.resolvedFrom)}`);
   }
+  lines.push(`Directory:  ${escapeForPrompt(request.cwd)}`, '');
+  if (request.args.length === 0) {
+    lines.push('Arguments (0): none');
+  } else {
+    lines.push(`Arguments (${request.args.length}):`);
+    request.args.forEach((arg, i) => {
+      lines.push(`  ${i + 1}. length ${arg.length}: ${escapeForPrompt(arg)}`);
+    });
+  }
   lines.push(
-    `Arguments:  [${request.args.map(escapeForPrompt).join(', ')}]`,
-    `Directory:  ${escapeForPrompt(request.cwd)}`,
     '',
     'No shell is involved: each argument is passed to the program exactly as shown.',
     'Approve only if you intended this exact command.'
   );
-  return lines.join('\n');
+  const message = lines.join('\n');
+  if (message.length > MAX_PROMPT_CHARS) {
+    throw new PromptTooLargeError(
+      `The approval prompt for '${request.command}' would be ${message.length} characters, ` +
+        `over the ${MAX_PROMPT_CHARS}-character limit, too large to review. Refusing; ` +
+        'split the work into smaller commands.'
+    );
+  }
+  return message;
 }
 
 /**
@@ -48,7 +76,9 @@ export function formatApprovalMessage(request: ApprovalRequest): string {
  * asked. `sampling` would route the decision to a model and is never treated as approval.
  * The capability is checked on every request, after the client has connected.
  */
-export function createElicitationApprover(server: Server): Approver {
+export function createElicitationApprover(
+  server: Pick<Server, 'getClientCapabilities' | 'elicitInput'>
+): Approver {
   return async (request: ApprovalRequest): Promise<boolean> => {
     if (!server.getClientCapabilities()?.elicitation) {
       throw new ApprovalUnavailableError(
@@ -58,9 +88,11 @@ export function createElicitationApprover(server: Server): Approver {
       );
     }
 
+    // Built before asking: an oversized prompt refuses without reaching the human.
+    const message = formatApprovalMessage(request);
     const result = await server.elicitInput(
       {
-        message: formatApprovalMessage(request),
+        message,
         requestedSchema: {
           type: 'object',
           properties: {

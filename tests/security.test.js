@@ -23,7 +23,12 @@ import { URL, fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { ElicitRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { escapeForPrompt, formatApprovalMessage } from '../build/approval.js';
+import {
+  MAX_PROMPT_CHARS,
+  createElicitationApprover,
+  escapeForPrompt,
+  formatApprovalMessage,
+} from '../build/approval.js';
 import { checkArguments, defaultCommands } from '../build/policy.js';
 import {
   CommandService,
@@ -851,5 +856,52 @@ describe('release hygiene', () => {
     for (const name of ['SUPER_SHELL_USE_SHELL', 'SUPER_SHELL_ENABLE_SHELL', 'CUSTOM_SHELL', 'SUPER_SHELL_SHELL_PATH']) {
       expect(manifest).not.toContain(name);
     }
+  });
+});
+
+describe('approval prompt layout and size', () => {
+  const req = (args) => ({ command: 'mv', program: '/bin/mv', args, cwd: '/tmp' });
+
+  test('each argument is on its own numbered line with its length', () => {
+    const msg = formatApprovalMessage(req(['a', 'a   ', 'two words']));
+    expect(msg).toContain('Arguments (3):');
+    expect(msg).toContain('  1. length 1: "a"');
+    expect(msg).toContain('  2. length 4: "a   "');
+    expect(msg).toContain('  3. length 9: "two words"');
+  });
+
+  test('no arguments is stated, not left blank', () => {
+    expect(formatApprovalMessage(req([]))).toContain('Arguments (0): none');
+  });
+
+  test('a prompt over the size cap is refused, never truncated', async () => {
+    const big = req(['x'.repeat(MAX_PROMPT_CHARS)]);
+    expect(() => formatApprovalMessage(big)).toThrow(/too large/);
+
+    let asked = 0;
+    const fakeServer = {
+      getClientCapabilities: () => ({ elicitation: { form: {} } }),
+      elicitInput: async () => {
+        asked += 1;
+        return { action: 'accept', content: { approve: true } };
+      },
+    };
+    const approver = createElicitationApprover(fakeServer);
+    await expect(approver(big)).rejects.toThrow(/too large/);
+    expect(asked).toBe(0);
+  });
+
+  ptest('an oversized approval request does not run', async () => {
+    const d = tmp();
+    const svc = new CommandService({
+      approver: createElicitationApprover({
+        getClientCapabilities: () => ({ elicitation: { form: {} } }),
+        elicitInput: async () => ({ action: 'accept', content: { approve: true } }),
+      }),
+    });
+    const target = join(d, 'y'.repeat(200));
+    const args = ['-p', ...Array.from({ length: 60 }, (_, i) => `${target}${i}`)];
+    expectRefused(await outcome(svc.executeCommand('mkdir', args)), /too large/);
+    expect(existsSync(`${target}0`)).toBe(false);
   });
 });
