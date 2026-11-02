@@ -335,6 +335,27 @@ describe('argument allowlists: anything not allowed is refused, never sent to ap
     }
   });
 
+  ptest('head/tail refuse +-prefixed operands (obsolete option syntax, e.g. follow)', async () => {
+    const d = tmp();
+    const f = join(d, 'f.txt');
+    writeFileSync(f, 'a\nb\n');
+    const svc = new CommandService({ approver: recordingApprover(true) });
+    for (const [cmd, args] of [
+      ['tail', ['+1f', f]],
+      ['tail', ['+1', f]],
+      ['tail', [f, '+1f']],
+      ['head', ['+5', f]],
+    ]) {
+      const r = await outcome(svc.executeCommand(cmd, args, { timeout: 1500 }), 3000);
+      expectRefused(r, /not permitted/);
+    }
+  });
+
+  test('chmod keeps +mode operands (a mode, not an option)', () => {
+    const chmod = defaultCommands(PlatformType.MACOS).find((e) => e.command === 'chmod');
+    expect(() => checkArguments(chmod, ['+x', 'file'])).not.toThrow();
+  });
+
   ptest('a command with no argument policy accepts no arguments at all', async () => {
     const svc = new CommandService();
     expectRefused(await outcome(svc.executeCommand('pwd', ['anything'])), /not permitted/);

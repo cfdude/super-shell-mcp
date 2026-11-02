@@ -30,6 +30,11 @@ export interface ArgPolicy {
   readonly maxOperands: number | 'unlimited';
   /** Windows only: further characters that introduce a flag (attrib uses `+`). */
   readonly extraFlagPrefixes?: readonly string[];
+  /**
+   * POSIX only: refuse operands starting with `+`. head and tail implementations accept
+   * an obsolete `+N...` option syntax (including follow) that has no leading `-`.
+   */
+  readonly refusePlusOperands?: boolean;
 }
 
 export interface CommandPolicyEntry {
@@ -98,13 +103,16 @@ function posixCommands(): CommandPolicyEntry[] {
       command: 'head',
       securityLevel: A,
       description: 'Print the first part of files',
-      args: posix([], 'unlimited', { '-n': NUMBER, '-c': NUMBER }),
+      args: { ...posix([], 'unlimited', { '-n': NUMBER, '-c': NUMBER }), refusePlusOperands: true },
     },
     {
       command: 'tail',
       securityLevel: A,
       description: 'Print the last part of files (no follow mode)',
-      args: posix([], 'unlimited', { '-n': TAIL_NUMBER, '-c': TAIL_NUMBER }),
+      args: {
+        ...posix([], 'unlimited', { '-n': TAIL_NUMBER, '-c': TAIL_NUMBER }),
+        refusePlusOperands: true,
+      },
     },
     {
       command: 'grep',
@@ -221,6 +229,9 @@ function checkPosix(command: string, spec: ArgPolicy, args: readonly string[]): 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (endOfOptions || arg === '-' || !arg.startsWith('-')) {
+      if (spec.refusePlusOperands && arg.startsWith('+')) {
+        refuse(command, arg, "operands starting with '+' are read as options by this command");
+      }
       operands++;
       continue;
     }
@@ -338,6 +349,7 @@ export function describeArgs(spec: ArgPolicy | undefined): Record<string, unknow
       Object.entries(spec.valueFlags ?? {}).map(([k, v]) => [k, v.source])
     ),
     maxOperands: spec.maxOperands,
+    ...(spec.refusePlusOperands ? { refusePlusOperands: true } : {}),
     ...(spec.extraFlagPrefixes ? { extraFlagPrefixes: [...spec.extraFlagPrefixes] } : {}),
   };
 }
