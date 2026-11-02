@@ -76,7 +76,8 @@ describe('real macOS approval dialog', () => {
       }
       return fn();
     };
-    // The previous test's helper may still be leaving the process table.
+    // Waits rather than asserting at once: one run saw a matching osascript in ps right
+    // after the previous test's helper had closed. The cause is not yet established.
     expect(await until(() => dialogPids().length === 0, 5000)).toBe(true);
 
     const transport = new StdioClientTransport({ command: process.execPath, args: [server], stderr: 'pipe' });
