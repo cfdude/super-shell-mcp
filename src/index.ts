@@ -37,7 +37,7 @@ if (removedShellEnvSet.length > 0) {
   process.exit(1);
 }
 
-const VERSION = '2.0.15';
+const VERSION = '3.0.0';
 
 // In ESM, __dirname is not available directly, so we create it
 const __dirname = path.dirname(fileURLToPath(import.meta.url));

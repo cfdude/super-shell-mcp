@@ -616,3 +616,23 @@ describe('approval prompt', () => {
     expect(escapeForPrompt('plain')).toBe('"plain"');
   });
 });
+
+describe('release hygiene', () => {
+  test('every version string agrees', () => {
+    const read = (p) => JSON.parse(readFileSync(new URL(p, import.meta.url), 'utf8'));
+    const pkg = read('../package.json').version;
+    const lock = read('../package-lock.json');
+    expect(lock.version).toBe(pkg);
+    expect(lock.packages[''].version).toBe(pkg);
+    expect(read('../manifest.json').version).toBe(pkg);
+    const src = readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8');
+    expect(src).toContain(`const VERSION = '${pkg}';`);
+  });
+
+  test('the DXT manifest maps none of the removed shell variables', () => {
+    const manifest = readFileSync(new URL('../manifest.json', import.meta.url), 'utf8');
+    for (const name of ['SUPER_SHELL_USE_SHELL', 'SUPER_SHELL_ENABLE_SHELL', 'CUSTOM_SHELL', 'SUPER_SHELL_SHELL_PATH']) {
+      expect(manifest).not.toContain(name);
+    }
+  });
+});
