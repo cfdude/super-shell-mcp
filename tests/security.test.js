@@ -1,0 +1,485 @@
+/**
+ * Exploit regressions for super-shell-mcp <= 2.0.15.
+ *
+ * Every test here exercises the REAL compiled build (`npm run build` first), never a
+ * mock. All filesystem effects happen inside throwaway directories under os.tmpdir().
+ */
+import { spawn } from 'node:child_process';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { ElicitRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { CommandService, CommandSecurityLevel } from '../build/services/command-service.js';
+
+const SERVER = fileURLToPath(new URL('../build/index.js', import.meta.url));
+const POSIX = process.platform !== 'win32';
+const ptest = POSIX ? test : test.skip;
+
+const dirs = [];
+function tmp() {
+  const d = realpathSync(mkdtempSync(join(tmpdir(), 'ssm-sec-')));
+  dirs.push(d);
+  return d;
+}
+afterAll(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
+
+/**
+ * Settle a promise, or report it still pending after `ms`. The pre-3.0 approval queue
+ * never settles, so without this a regression would hang instead of failing.
+ */
+async function outcome(promise, ms = 3000) {
+  let timer;
+  const pending = new Promise((resolve) => {
+    timer = setTimeout(() => resolve({ status: 'pending' }), ms);
+  });
+  const settled = promise.then(
+    (value) => ({ status: 'resolved', value }),
+    (error) => ({ status: 'rejected', error }),
+  );
+  const r = await Promise.race([settled, pending]);
+  clearTimeout(timer);
+  return r;
+}
+
+function expectRefused(r, pattern) {
+  expect(r.status).toBe('rejected');
+  if (pattern) expect(r.error.message).toMatch(pattern);
+}
+
+/** An approver that records every request and answers `answer`. */
+function recordingApprover(answer) {
+  const calls = [];
+  const fn = async (req) => {
+    calls.push(req);
+    if (answer instanceof Error) throw answer;
+    return answer;
+  };
+  fn.calls = calls;
+  return fn;
+}
+
+async function connect({ elicit } = {}) {
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [SERVER],
+    stderr: 'pipe',
+  });
+  const client = new Client(
+    { name: 'security-test', version: '0.0.0' },
+    { capabilities: elicit ? { elicitation: {} } : {} },
+  );
+  const seen = [];
+  if (elicit) {
+    client.setRequestHandler(ElicitRequestSchema, async (req) => {
+      seen.push(req.params);
+      return elicit(req.params);
+    });
+  }
+  await client.connect(transport);
+  return { client, seen };
+}
+
+function textOf(result) {
+  return (result.content ?? []).map((c) => c.text ?? '').join('\n');
+}
+
+describe('GHSA-9rq7-22jx-rx4w / GHSA-wfc9-5qhq-qp6m: SAFE commands cannot run other programs', () => {
+  ptest('find -exec cannot run an arbitrary program without approval', async () => {
+    const d = tmp();
+    const marker = join(d, 'MARKER');
+    const svc = new CommandService();
+    const r = await outcome(
+      svc.executeCommand('find', [d, '-maxdepth', '0', '-exec', 'touch', marker, ';']),
+    );
+    expect(existsSync(marker)).toBe(false);
+    expectRefused(r, /not permitted/);
+  });
+
+  ptest('find is absent from the default policy', () => {
+    const svc = new CommandService();
+    expect(svc.getPolicy().commands.find).toBeUndefined();
+  });
+
+  ptest('a command given as a path runs nothing, even when its basename is SAFE', async () => {
+    const d = tmp();
+    const marker = join(d, 'MARKER');
+    const fake = join(d, 'ls');
+    writeFileSync(fake, `#!/bin/sh\n/usr/bin/touch "${marker}"\n`);
+    chmodSync(fake, 0o755);
+    const svc = new CommandService();
+    const r = await outcome(svc.executeCommand(fake, []));
+    expect(existsSync(marker)).toBe(false);
+    expectRefused(r, /bare program name/);
+  });
+
+  test('echo via an absolute path is refused', async () => {
+    const svc = new CommandService();
+    expectRefused(await outcome(svc.executeCommand('/bin/echo', ['hi'])), /bare program name/);
+    expectRefused(await outcome(svc.executeCommand('..\\echo', ['hi'])), /bare program name/);
+    expectRefused(await outcome(svc.executeCommand('', [])), /bare program name/);
+    expectRefused(await outcome(svc.executeCommand('echo\u0000x', [])), /bare program name/);
+  });
+});
+
+describe('CWE-862: the model cannot widen its own authority', () => {
+  const REMOVED_TOOLS = [
+    'get_whitelist',
+    'add_to_whitelist',
+    'update_security_level',
+    'remove_from_whitelist',
+    'get_pending_commands',
+    'approve_command',
+    'deny_command',
+  ];
+
+  test('policy-mutating and self-approval tools are absent from the tool list', async () => {
+    const { client } = await connect();
+    try {
+      const { tools } = await client.listTools();
+      const names = tools.map((t) => t.name);
+      for (const removed of REMOVED_TOOLS) expect(names).not.toContain(removed);
+      expect(names.sort()).toEqual(['execute_command', 'get_platform_info', 'get_policy']);
+
+      const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
+      expect(byName.get_policy.annotations).toMatchObject({
+        readOnlyHint: true,
+        destructiveHint: false,
+      });
+      expect(byName.get_platform_info.annotations).toMatchObject({ readOnlyHint: true });
+      expect(byName.execute_command.annotations).toMatchObject({
+        readOnlyHint: false,
+        destructiveHint: true,
+      });
+
+      // Calling a removed tool is a protocol error, not a silent success.
+      await expect(
+        client.callTool({
+          name: 'add_to_whitelist',
+          arguments: { command: 'rm', securityLevel: 'safe' },
+        }),
+      ).rejects.toThrow(/Unknown tool/);
+    } finally {
+      await client.close();
+    }
+  });
+
+  test('CommandService exposes no mutator or pending-approval API', () => {
+    const svc = new CommandService();
+    for (const m of [
+      'addToWhitelist',
+      'removeFromWhitelist',
+      'updateSecurityLevel',
+      'getPendingCommands',
+      'queueCommandForApprovalNonBlocking',
+      'approveCommand',
+      'denyCommand',
+    ]) {
+      expect(svc[m]).toBeUndefined();
+    }
+  });
+
+  ptest('add-then-approve cannot promote a FORBIDDEN command', async () => {
+    const svc = new CommandService({ approver: recordingApprover(true) });
+    // The pre-3.0 attack: overwrite rm as SAFE, then run it.
+    try {
+      svc.addToWhitelist({ command: 'rm', securityLevel: CommandSecurityLevel.SAFE });
+    } catch {
+      /* method gone */
+    }
+    const policy = svc.getPolicy();
+    try {
+      policy.commands.rm.securityLevel = 'safe';
+    } catch {
+      /* frozen */
+    }
+    const d = tmp();
+    const victim = join(d, 'victim');
+    writeFileSync(victim, 'x');
+    const r = await outcome(svc.executeCommand('rm', [victim]));
+    expect(existsSync(victim)).toBe(true);
+    expectRefused(r, /forbidden/i);
+    expect(svc.getPolicy().commands.rm.securityLevel).toBe(CommandSecurityLevel.FORBIDDEN);
+  });
+});
+
+describe('CWE-78: no shell interpretation, ever', () => {
+  ptest('the removed useShell option does not interpret metacharacters', async () => {
+    const d = tmp();
+    const marker = join(d, 'MARKER');
+    let svc;
+    try {
+      svc = new CommandService({ useShell: true, shell: '/bin/sh' });
+    } catch (e) {
+      expect(e.message).toMatch(/removed/);
+      return;
+    }
+    const r = await outcome(svc.executeCommand('echo', [`hi; /usr/bin/touch ${marker}`]));
+    expect(existsSync(marker)).toBe(false);
+    expect(r.status).toBe('resolved');
+    expect(r.value.stdout.trim()).toBe(`hi; /usr/bin/touch ${marker}`);
+  });
+
+  test('no source file passes a shell option to a child process', () => {
+    for (const f of ['../src/services/command-service.ts', '../src/index.ts']) {
+      const src = readFileSync(new URL(f, import.meta.url), 'utf8');
+      expect(src).not.toMatch(/\bshell\s*:/);
+      expect(src).not.toMatch(/useShell/);
+    }
+  });
+
+  test.each([
+    'SUPER_SHELL_USE_SHELL',
+    'SUPER_SHELL_ENABLE_SHELL',
+    'CUSTOM_SHELL',
+    'SUPER_SHELL_SHELL_PATH',
+  ])('the server refuses to start when %s is set', async (name) => {
+    const env = { PATH: process.env.PATH ?? '', [name]: '1' };
+    const child = spawn(process.execPath, [SERVER], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    let stderr = '';
+    child.stderr.on('data', (d) => (stderr += d));
+    const code = await new Promise((resolve) => {
+      const killer = setTimeout(() => {
+        child.kill('SIGKILL');
+        resolve('still running');
+      }, 4000);
+      child.on('exit', (c) => {
+        clearTimeout(killer);
+        resolve(c);
+      });
+    });
+    child.stdin.destroy();
+    expect(code).not.toBe('still running');
+    expect(code).not.toBe(0);
+    expect(stderr).toContain(name);
+    expect(stderr).toMatch(/removed/i);
+  });
+});
+
+describe('argument allowlists: anything not allowed is refused, never sent to approval', () => {
+  ptest('an unknown flag on a SAFE command is refused', async () => {
+    const svc = new CommandService();
+    expectRefused(await outcome(svc.executeCommand('ls', ['-Z'])), /not permitted/);
+    expectRefused(await outcome(svc.executeCommand('ls', ['--color=always'])), /not permitted/);
+    expectRefused(await outcome(svc.executeCommand('pwd', ['-L'])), /not permitted/);
+  });
+
+  ptest('an unknown flag on an approval command is refused without asking', async () => {
+    const d = tmp();
+    mkdirSync(join(d, 'src'));
+    const approver = recordingApprover(true);
+    const svc = new CommandService({ approver });
+    const r = await outcome(svc.executeCommand('cp', ['-R', join(d, 'src'), join(d, 'dst')]));
+    expectRefused(r, /not permitted/);
+    expect(approver.calls).toHaveLength(0);
+    expect(existsSync(join(d, 'dst'))).toBe(false);
+  });
+
+  ptest('grep -f / --file cannot read a pattern file, in any position or spelling', async () => {
+    const d = tmp();
+    const secret = join(d, 'secret');
+    const target = join(d, 'target');
+    writeFileSync(secret, 'AKIA\n');
+    writeFileSync(target, 'AKIA\n');
+    const approver = recordingApprover(true);
+    const svc = new CommandService({ approver });
+    for (const args of [
+      ['-f', secret, target],
+      ['-if', secret, target],
+      [`--file=${secret}`, target],
+      ['--file', secret, target],
+      // GNU permutes: a flag after an operand is still a flag.
+      ['AKIA', target, '-f', secret],
+    ]) {
+      expectRefused(await outcome(svc.executeCommand('grep', args)), /not permitted/);
+    }
+    expect(approver.calls).toHaveLength(0);
+  });
+
+  ptest('recursion flags are refused for every reader', async () => {
+    const d = tmp();
+    const svc = new CommandService({ approver: recordingApprover(true) });
+    for (const [cmd, args] of [
+      ['grep', ['-r', 'x', d]],
+      ['grep', ['-R', 'x', d]],
+      ['grep', ['--recursive', 'x', d]],
+      ['grep', ['--dereference-recursive', 'x', d]],
+      ['grep', ['-d', 'recurse', 'x', d]],
+      ['grep', ['-ir', 'x', d]],
+      ['ls', ['-R', d]],
+      ['ls', ['-lR', d]],
+      ['cp', ['-r', d, `${d}-copy`]],
+      ['chmod', ['-R', '755', d]],
+      ['tail', ['-f', join(d, 'x')]],
+    ]) {
+      expectRefused(await outcome(svc.executeCommand(cmd, args)), /not permitted/);
+    }
+  });
+
+  ptest('a command with no argument policy accepts no arguments at all', async () => {
+    const svc = new CommandService();
+    expectRefused(await outcome(svc.executeCommand('pwd', ['anything'])), /not permitted/);
+  });
+
+  ptest('-- ends option parsing: a dash-led pattern is an operand', async () => {
+    const d = tmp();
+    const f = join(d, 'f.txt');
+    writeFileSync(f, 'one\n-f two\n');
+    const svc = new CommandService({ approver: recordingApprover(true) });
+    const r = await svc.executeCommand('grep', ['--', '-f', f]);
+    expect(r.stdout.trim()).toBe('-f two');
+  });
+
+  ptest('no disallowed letter passes in any position, for every default command', async () => {
+    const approver = recordingApprover(true);
+    const svc = new CommandService({ approver });
+    const { commands } = svc.getPolicy();
+    const letters = [...'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'];
+    const leaks = [];
+    let checked = 0;
+    for (const [cmd, entry] of Object.entries(commands)) {
+      if (entry.securityLevel === CommandSecurityLevel.FORBIDDEN) continue;
+      const spec = entry.args ?? { flags: [], valueFlags: {} };
+      const bools = spec.flags.filter((f) => /^-[A-Za-z0-9]$/.test(f));
+      const valueLetters = Object.keys(spec.valueFlags ?? {}).filter((f) => /^-[A-Za-z]$/.test(f));
+      const allowed = new Set([...bools, ...valueLetters].map((f) => f[1]));
+      const a = bools[0]?.[1];
+      for (const c of letters) {
+        if (allowed.has(c)) continue;
+        const shapes = [`-${c}`];
+        if (a) shapes.push(`-${a}${c}`, `-${c}${a}`, `-${a}${c}${a}`);
+        for (const shape of shapes) {
+          const r = await outcome(svc.executeCommand(cmd, [shape]));
+          if (r.status !== 'rejected' || !/not permitted/.test(r.error.message)) {
+            leaks.push(`${cmd} ${shape}: ${r.status} ${r.error?.message ?? ''}`);
+          }
+          checked += 1;
+        }
+      }
+    }
+    expect(leaks).toEqual([]);
+    expect(approver.calls).toHaveLength(0);
+    expect(checked).toBeGreaterThan(500);
+  }, 60000);
+});
+
+describe('approval requires a human via MCP elicitation, and fails closed', () => {
+  ptest('with no approval channel, an approval command is refused and nothing runs', async () => {
+    const d = tmp();
+    const target = join(d, 'made');
+    const svc = new CommandService();
+    const r = await outcome(svc.executeCommand('mkdir', [target]));
+    expectRefused(r, /requires approval.*elicitation/s);
+    expect(existsSync(target)).toBe(false);
+  });
+
+  ptest('an injected approver that accepts runs the command and sees the resolved program', async () => {
+    const d = tmp();
+    const target = join(d, 'made');
+    const approver = recordingApprover(true);
+    const svc = new CommandService({ approver });
+    const r = await svc.executeCommand('mkdir', [target]);
+    expect(r.exitCode).toBe(0);
+    expect(existsSync(target)).toBe(true);
+    expect(approver.calls).toHaveLength(1);
+    expect(approver.calls[0].command).toBe('mkdir');
+    expect(approver.calls[0].program).toMatch(/^\/.*mkdir$/);
+    expect(approver.calls[0].args).toEqual([target]);
+  });
+
+  ptest('an approver that declines or throws refuses, and nothing runs', async () => {
+    const d = tmp();
+    for (const answer of [false, new Error('client went away')]) {
+      const target = join(d, `made-${String(answer).length}`);
+      const svc = new CommandService({ approver: recordingApprover(answer) });
+      expectRefused(await outcome(svc.executeCommand('mkdir', [target])), /not approved|denied/i);
+      expect(existsSync(target)).toBe(false);
+    }
+  });
+
+  ptest('over MCP: a client without elicitation gets a refusal, not a queue', async () => {
+    const d = tmp();
+    const target = join(d, 'made');
+    const { client } = await connect();
+    try {
+      const r = await outcome(
+        client.callTool({ name: 'execute_command', arguments: { command: 'mkdir', args: [target] } }),
+        5000,
+      );
+      expect(r.status).toBe('resolved');
+      expect(r.value.isError).toBe(true);
+      expect(textOf(r.value)).toMatch(/elicitation/);
+      expect(existsSync(target)).toBe(false);
+    } finally {
+      await client.close();
+    }
+  });
+
+  ptest('over MCP: accept runs; decline, cancel and unchecked accept refuse', async () => {
+    const d = tmp();
+    const cases = [
+      ['accept', { action: 'accept', content: { approve: true } }, true],
+      ['decline', { action: 'decline' }, false],
+      ['cancel', { action: 'cancel' }, false],
+      ['accept-unchecked', { action: 'accept', content: { approve: false } }, false],
+    ];
+    for (const [label, answer, runs] of cases) {
+      const target = join(d, label);
+      const { client, seen } = await connect({ elicit: () => answer });
+      try {
+        const r = await outcome(
+          client.callTool({
+            name: 'execute_command',
+            arguments: { command: 'mkdir', args: [target] },
+          }),
+          5000,
+        );
+        expect(r.status).toBe('resolved');
+        expect(existsSync(target)).toBe(runs);
+        expect(Boolean(r.value.isError)).toBe(!runs);
+        expect(seen).toHaveLength(1);
+        expect(seen[0].message).toContain(JSON.stringify(target));
+        expect(seen[0].message).toMatch(/\/[^\s]*mkdir/);
+        expect(seen[0].requestedSchema.properties.approve.default).toBeUndefined();
+      } finally {
+        await client.close();
+      }
+    }
+  });
+});
+
+describe('program resolution: only root-owned, non-writable trusted directories', () => {
+  ptest('a user-owned trusted directory is refused at resolution time', async () => {
+    const d = tmp();
+    const marker = join(d, 'MARKER');
+    const fake = join(d, 'ls');
+    writeFileSync(fake, `#!/bin/sh\n/usr/bin/touch "${marker}"\n`);
+    chmodSync(fake, 0o755);
+    const svc = new CommandService({ trustedDirs: [d] });
+    const r = await outcome(svc.executeCommand('ls', []));
+    expect(existsSync(marker)).toBe(false);
+    expectRefused(r, /not owned by root|writable/);
+  });
+
+  ptest('positive control: the same injection pointed at system directories resolves', async () => {
+    const svc = new CommandService({ trustedDirs: ['/bin', '/usr/bin'] });
+    const r = await svc.executeCommand('ls', ['-d', '/']);
+    expect(r.stdout.trim()).toBe('/');
+  });
+
+  ptest('a program missing from every trusted directory is refused', async () => {
+    const svc = new CommandService({ trustedDirs: [tmp()] });
+    expectRefused(await outcome(svc.executeCommand('ls', [])), /not found/);
+  });
+});

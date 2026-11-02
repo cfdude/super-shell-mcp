@@ -20,8 +20,8 @@
     "start": "node build/index.js",
     "dev": "ts-node --esm src/index.ts",
     "lint": "eslint .",
-    "test": "jest --config=jest.config.cjs",
-    "test:quiet": "jest --config=jest.config.cjs --silent"
+    "test": "npm run build && NODE_OPTIONS=--experimental-vm-modules jest --config=jest.config.cjs",
+    "test:quiet": "npm run build && NODE_OPTIONS=--experimental-vm-modules jest --config=jest.config.cjs --silent"
   },
   "keywords": [
     "mcp",
