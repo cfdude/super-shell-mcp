@@ -454,10 +454,10 @@ export class CommandService {
 
     // Arguments are checked before execution AND before approval: a disallowed argument
     // is refused outright, never offered to a human.
-    const operands = checkArguments(entry, args);
+    checkArguments(entry, args);
     // The child runs in this exact directory; the special-file check uses the same one.
     const cwd = process.cwd();
-    this.checkSpecialFiles(entry, operands, cwd);
+    this.checkSpecialFiles(entry, args, cwd);
 
     const resolved = resolveProgram(command, this.trustedDirs);
 
@@ -503,8 +503,9 @@ export class CommandService {
       }
     }
 
-    // Approval can take minutes: check operands again immediately before the program starts.
-    this.checkSpecialFiles(entry, checkArguments(entry, args), cwd);
+    // Approval can take minutes: check again immediately before the program starts.
+    checkArguments(entry, args);
+    this.checkSpecialFiles(entry, args, cwd);
     // Last check before the program starts: an approval that outlived its call never runs.
     assertNotCancelled(command, options.signal, 'after approval');
     return runChild({
@@ -519,9 +520,13 @@ export class CommandService {
     });
   }
 
-  private checkSpecialFiles(entry: CommandPolicyEntry, operands: string[], cwd: string): void {
+  /**
+   * Every argument is judged, flags included, not only what checkArguments calls an
+   * operand: BSD getopt stops at the first operand, so `wc f -l` opens a file named `-l`.
+   */
+  private checkSpecialFiles(entry: CommandPolicyEntry, args: readonly string[], cwd: string): void {
     if (process.platform !== 'win32') {
-      assertNoSpecialFileOperands(entry, operands, cwd);
+      assertNoSpecialFileOperands(entry, args, cwd);
     }
   }
 }

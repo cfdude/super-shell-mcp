@@ -752,6 +752,22 @@ describe('execution', () => {
     expect(() => assertNoSpecialFileOperands(wc, ['f', '-l'], d)).toThrow(/special file/);
   });
 
+  ptest('the service judges flag-shaped arguments as names, not only operands', async () => {
+    const d = tmp();
+    execFileSync('/usr/bin/mkfifo', [join(d, '-l')]);
+    writeFileSync(join(d, 'f'), 'x\n');
+    const before = process.cwd();
+    process.chdir(d);
+    try {
+      const svc = new CommandService();
+      // BSD wc stops option parsing at `f`, then opens the FIFO named `-l`.
+      const r = await outcome(svc.executeCommand('wc', ['f', '-l'], { timeout: 1500 }), 3000);
+      expectRefused(r, /special file/);
+    } finally {
+      process.chdir(before);
+    }
+  });
+
   ptest('a stat error other than "no such entry" refuses instead of passing', () => {
     const d = tmp();
     const wc = defaultCommands(PlatformType.MACOS).find((e) => e.command === 'wc');
