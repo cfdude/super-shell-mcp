@@ -532,6 +532,18 @@ describe('Windows argument syntax (checked as pure logic on every platform)', ()
     refused('attrib', ['+R', 'C:\\Program Files\\x.txt']);
   });
 
+  test("an embedded '/' cannot smuggle a switch inside an operand or a flag", () => {
+    refused('findstr', ['needle/S', 'file.txt']);
+    refused('findstr', ['needle', 'a/b']);
+    refused('where', ['notepad/R']);
+    refused('attrib', ['+R', 'dir/S']);
+    refused('findstr', ['/S/X', 'needle', 'file.txt']);
+    refused('findstr', ['/I/S', 'needle', 'file.txt']);
+    refused('findstr', ['-I/S', 'needle', 'file.txt']);
+    refused('findstr', ['/C:a/S', 'file.txt']);
+    allowed('findstr', ['/I', 'needle', 'C:\\dir\\file.txt']);
+  });
+
   test('a backslash-quote sequence is refused', () => {
     refused('findstr', ['needle', 'C:\\dir\\" /S \\"x']);
     refused('findstr', ['needle', 'a\\"b']);

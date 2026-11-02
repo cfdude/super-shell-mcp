@@ -275,9 +275,18 @@ function checkWindows(command: string, spec: ArgPolicy, args: readonly string[])
     if (/["\s]/.test(arg)) {
       refuse(command, arg, 'on Windows, arguments cannot contain double quotes or whitespace');
     }
+    // Windows tools may treat a `/` anywhere in a token as the start of a switch, so a
+    // single argument could carry an unchecked one (`needle/S`, `/I/S`). Windows paths
+    // use `\`, so no operand needs `/`, and no flag (or flag value) may hold a second one.
     if (!prefixes.some((p) => arg.startsWith(p))) {
+      if (arg.includes('/')) {
+        refuse(command, arg, "on Windows, operands cannot contain '/' (use '\\' in paths)");
+      }
       operands++;
       continue;
+    }
+    if (arg.slice(1).includes('/')) {
+      refuse(command, arg, "on Windows, a flag cannot contain another '/'");
     }
     const upper = arg.toUpperCase();
     if (flags.includes(upper)) continue;
