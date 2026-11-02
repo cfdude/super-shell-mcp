@@ -8,8 +8,6 @@ An MCP (Model Context Protocol) server for running a fixed set of commands acros
 
 > **3.0.0 is a breaking security release.** Shell execution, the whitelist-editing tools and the approval tools are gone, and the server refuses to start if a removed shell variable is still set. See [Upgrading to 3.0](#upgrading-to-30) and [SECURITY.md](SECURITY.md).
 
-> 🎉 **Now available as a Claude Desktop Extension!** Install with one click using the `.dxt` package - no developer tools or configuration required.
-
 ## Features
 
 - Run allowlisted commands through MCP on Windows, macOS, and Linux
@@ -27,29 +25,12 @@ An MCP (Model Context Protocol) server for running a fixed set of commands acros
 
 ## Installation
 
-### Option 1: Claude Desktop Extension (.dxt) - Recommended
+### Option 1: Claude Desktop Extension (.dxt)
 
-**One-Click Installation for Claude Desktop:**
+1. **Download** the `super-shell-mcp.dxt` attached to a 3.x [release](https://github.com/cfdude/super-shell-mcp/releases). The package is a release asset, not a file in this repository.
+2. **Install** it by double-clicking the file while Claude Desktop is open, or in Claude Desktop go to **Settings** > **Extensions** > **Add Extension** and select it.
 
-1. **Download** the `super-shell-mcp.dxt` file from the [latest release](https://github.com/cfdude/super-shell-mcp/releases)
-2. **Quick Install**: Double-click the `.dxt` file while Claude Desktop is open
-   
-   **OR**
-   
-   **Manual Install**: 
-   - Open Claude Desktop
-   - Go to **Settings** > **Extensions**
-   - Click **"Add Extension"**
-   - Select the downloaded `super-shell-mcp.dxt` file
-
-3. **Start using** - The extension is ready to use immediately!
-
-✅ **Benefits of DXT Installation:**
-- No developer tools required (Node.js, Python, etc.)
-- No manual configuration files
-- Automatic dependency management
-- One-click installation and updates
-- Secure credential storage in OS keychain
+> ⚠️ Any `.dxt` built before 3.0.0, including the one that used to be committed to this repository, bundles the vulnerable 2.0.x code. Remove it from Claude Desktop and install a 3.x package instead.
 
 ### Option 2: Installing via Smithery
 
@@ -77,7 +58,7 @@ npm run build
 
 ### For Claude Desktop Extension Users (.dxt)
 
-If you installed using the `.dxt` extension (Option 1), **you're ready to go!** No additional configuration needed. The extension handles everything automatically:
+If you installed the `.dxt` extension (Option 1), no further configuration is needed:
 
 - ✅ **Automatic startup** when Claude Desktop launches
 - ✅ **Platform detection** with a platform-specific command policy

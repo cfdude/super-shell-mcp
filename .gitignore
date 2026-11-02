@@ -26,3 +26,7 @@ dist/
 
 # Logs
 logs/*.log
+
+# Packaged extensions are release assets, never committed
+*.dxt
+*.mcpb
