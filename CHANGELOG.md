@@ -5,6 +5,36 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.0] - 2026-11-02
+
+This is a breaking security release. Upgrade from any 2.x version.
+
+### Security
+- **GHSA-9rq7-22jx-rx4w (high) and GHSA-wfc9-5qhq-qp6m.** A SAFE command with no argument list accepted any arguments, so `find` could run arbitrary programs without approval, `rm` included, even though `rm` is forbidden. Any argument mismatch fell back to approval instead of refusing. Commands were matched by basename, so a path to any binary named like a SAFE command ran as SAFE. Fixed by per-command argument allowlists that refuse anything not allowed, removing `find` from the defaults, and resolving bare names only in trusted system directories. Reported by bebold6133 and Rickz1.
+- **CWE-862 (missing authorization).** The model could promote a FORBIDDEN command to SAFE (`add_to_whitelist`, `update_security_level`), remove entries, and approve its own queued requests (`approve_command`). These tools are removed, and the policy is now immutable. Approval now happens through MCP elicitation, which asks the human.
+- **CWE-78 (OS command injection).** The opt-in shell mode passed arguments to a shell for interpretation. Shell execution is removed entirely.
+- Program resolution is hardened and re-checked after approval. Children get a constructed environment, closed stdin, a timeout and an output limit.
+
+### Breaking changes
+- Removed MCP tools: `get_whitelist`, `add_to_whitelist`, `update_security_level`, `remove_from_whitelist`, `get_pending_commands`, `approve_command`, `deny_command`.
+- `requires_approval` commands run only when the MCP client supports `elicitation` and the human approves. Otherwise they are refused instead of queued.
+- Removed shell mode. The server now **refuses to start** if `SUPER_SHELL_USE_SHELL`, `SUPER_SHELL_ENABLE_SHELL`, `CUSTOM_SHELL` or `SUPER_SHELL_SHELL_PATH` is set. The `CommandService` options `shell` and `useShell` now throw.
+- `command` must be a bare name (`ls`, not `/bin/ls`).
+- Every command has an argument allowlist. A command without one accepts no arguments, and any disallowed argument is refused.
+- Default policy changes:
+  - `find` and `cd` are removed, along with the Windows cmd.exe builtins (`dir`, `type`, `cd`, `ver`, `echo`, `copy`, `move`, `rename`, `mkdir`, `rmdir`).
+  - `cat`, `head`, `tail`, `grep` and `findstr` now require approval.
+  - No default command allows recursion.
+- `CommandService` API: removed `addToWhitelist`, `removeFromWhitelist`, `updateSecurityLevel`, `getWhitelist`, `getPendingCommands`, `queueCommandForApprovalNonBlocking`, `approveCommand`, `denyCommand`, `getShell`, `isShellEnabled` and the event emitter. Added `getPolicy()`, plus the `approver`, `maxBuffer` and `trustedDirs` options.
+- A non-zero exit is reported as an error that keeps its exit code, stdout and stderr.
+
+### Added
+- Read-only `get_policy` tool. All tools now carry MCP annotations.
+- `SECURITY.md` with the reporting process and known limits.
+
+### Fixed
+- The test suite now runs against the compiled server. It previously ran against a hand-written mock (`jest.setup.cjs`), so it never exercised shipped code. `npm test` now builds first and runs Jest with `--experimental-vm-modules`.
+
 ## [2.0.15] - 2025-09-17
 
 ### Security

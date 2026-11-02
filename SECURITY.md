@@ -1,0 +1,39 @@
+# Security Policy
+
+## Reporting a vulnerability
+
+Please report vulnerabilities privately through GitHub's private vulnerability reporting:
+
+https://github.com/cfdude/super-shell-mcp/security/advisories/new
+
+Include the version, platform, the MCP client you used, and the smallest request that reproduces the problem. Please don't open a public issue for a vulnerability.
+
+## Supported versions
+
+| Version | Supported |
+|---|---|
+| 3.x | Yes |
+| 2.x and earlier | No. 2.0.15 and earlier are affected by GHSA-9rq7-22jx-rx4w and GHSA-wfc9-5qhq-qp6m; upgrade to 3.x |
+
+## Security model
+
+- **No shell.** Programs are started directly with an argument vector. Nothing in a request is interpreted by a shell.
+- **Immutable policy.** The command policy is built into the server, selected by platform at startup and frozen. No MCP tool can change it, and no tool can approve a command.
+- **Argument allowlists.** Every command declares the flags and operands it accepts. Anything else is refused outright and is never escalated to approval. A command with no argument list accepts no arguments.
+- **Trusted program resolution.** A command must be a bare name. It is resolved only in fixed system directories, never via `PATH`. On macOS and Linux, the resolved file and every directory above it must be owned by root, must not be world-writable, and must not be group-writable unless the group is root's. This is checked on every request and again after approval.
+- **Human approval through MCP elicitation.** `requires_approval` commands run only if the client declared the `elicitation` capability and the human explicitly approves. Every other outcome refuses, including no capability, decline, cancel, an unanswered prompt or an error. `sampling` is never treated as approval.
+- **Bounded execution.** The environment is constructed, not inherited, and stdin is closed. Each run has a timeout and an output limit.
+
+## Known limits
+
+These are real limits of 3.0. They are listed so nobody assumes a guarantee that doesn't exist.
+
+- **No path confinement yet.** Commands can name any path the server's user can reach. Once approved, a reader (`cat`, `head`, `tail`, `grep`, `findstr`) can read any file that user can read. A write command (`mv`, `cp`, `chmod`, ...) can change any file that user can change. Read the approval prompt before you accept it. Safe commands such as `ls` and `wc` reveal metadata (names, sizes, counts) for any reachable path without approval.
+- **Future path confinement must fail closed.** When path confinement is added, an operand that can't be fully resolved (for example a dangling symbolic link, or a path whose final component doesn't exist yet) must be judged by where it *would* resolve, or refused. It must never be judged as in scope by default.
+- **Trusted directories are only as trustworthy as root or an administrator.** Anyone who can write to `/bin`, `/usr/bin`, `/usr/sbin`, `/sbin` or `System32` can change what a command runs. The ownership and mode checks catch user-writable locations, not a compromised administrator.
+- **Time-of-check to time-of-use.** Resolution is re-checked after approval, but a privileged actor can still swap a file between the final check and the moment the program starts.
+- **Windows assumptions.** On Windows, programs are taken from `%SystemRoot%\System32` (default `C:\Windows\System32`), read from the server's environment at startup. The POSIX ownership and mode checks are not applied on Windows, and no equivalent ACL check exists yet. The Windows code paths are not exercised in CI.
+- **Windows arguments can't contain spaces or double quotes.** Windows hands a program a single command line, which the program re-parses with its own rules. Any argument containing a double quote or whitespace is refused so the checked arguments are the ones the program sees. As a result, Windows paths with spaces (for example under `C:\Program Files`) can't be passed.
+- **Allowlists are judgement, not proof.** Each default command's flags were reviewed for program execution, file reading beyond named operands, and recursion. Platform implementations differ, and a facility nobody noticed would get past that review. The default set is kept small enough to audit by hand for that reason.
+- **The working directory is the server's own.** Relative operands resolve against the directory the server was started in.
+- **Approval quality depends on the client.** The prompt escapes control and bidirectional characters, but how the client renders it, and whether a human actually reads it, is outside this server's control.

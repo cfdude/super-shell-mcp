@@ -2,8 +2,8 @@
   "dxt_version": "0.1",
   "name": "super-shell-mcp",
   "version": "2.0.15",
-  "description": "Execute shell commands across multiple platforms with built-in security controls",
-  "long_description": "An MCP server for executing shell commands on Windows, macOS, and Linux with automatic platform detection, command whitelisting, and approval workflows for security.",
+  "description": "Run allowlisted commands across platforms without a shell, with human approval for risky commands",
+  "long_description": "An MCP server for running a fixed, immutable set of commands on Windows, macOS, and Linux. Programs run directly with no shell, only with allowlisted arguments, and only from trusted system directories. Commands that can change or reveal files require human approval through MCP elicitation.",
   "author": {
     "name": "cfdude",
     "url": "https://github.com/cfdude/super-shell-mcp"
@@ -13,50 +13,35 @@
     "url": "https://github.com/cfdude/super-shell-mcp"
   },
   "license": "MIT",
-  "keywords": ["shell", "commands", "security", "cross-platform", "terminal"],
+  "keywords": [
+    "shell",
+    "commands",
+    "security",
+    "cross-platform",
+    "terminal"
+  ],
   "server": {
     "type": "node",
     "entry_point": "server/index.js",
     "mcp_config": {
       "command": "node",
-      "args": ["${__dirname}/server/index.js"],
-      "env": {
-        "CUSTOM_SHELL": "${user_config.shell_path}",
-        "SUPER_SHELL_USE_SHELL": "${user_config.enable_shell_mode}"
-      }
+      "args": [
+        "${__dirname}/server/index.js"
+      ]
     }
   },
   "tools": [
     {
       "name": "execute_command",
-      "description": "Execute shell commands with security controls"
+      "description": "Run an allowlisted command without a shell; approval-gated commands ask the human via elicitation"
     },
     {
-      "name": "get_whitelist",
-      "description": "Get list of whitelisted commands"
-    },
-    {
-      "name": "add_to_whitelist",
-      "description": "Add commands to the security whitelist"
+      "name": "get_policy",
+      "description": "Read the effective, immutable command policy"
     },
     {
       "name": "get_platform_info",
-      "description": "Get current platform and shell information"
+      "description": "Get current platform information"
     }
-  ],
-  "user_config": {
-    "shell_path": {
-      "type": "string",
-      "title": "Custom Shell Path",
-      "description": "Optional: Specify a custom shell path (e.g., /bin/zsh, C:\\Windows\\System32\\cmd.exe)",
-      "required": false
-    },
-    "enable_shell_mode": {
-      "type": "boolean",
-      "title": "Enable Shell Parsing (unsafe)",
-      "description": "Set to true only if you fully trust the commands being executed.",
-      "required": false,
-      "default": false
-    }
-  }
+  ]
 }

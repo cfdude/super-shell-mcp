@@ -4,28 +4,26 @@
 
 [![smithery badge](https://smithery.ai/badge/@cfdude/super-shell-mcp)](https://smithery.ai/package/@cfdude/super-shell-mcp)
 
-An MCP (Model Context Protocol) server for executing shell commands across multiple platforms (Windows, macOS, Linux). This server provides a secure way to execute shell commands with built-in whitelisting and approval mechanisms.
+An MCP (Model Context Protocol) server for running a fixed set of commands across multiple platforms (Windows, macOS, Linux). Programs run directly, never through a shell, and only with arguments their policy allows. Commands that can change or reveal files run only after you approve them in your MCP client.
+
+> **3.0.0 is a breaking security release.** Shell execution, the whitelist-editing tools and the approval tools are gone, and the server refuses to start if a removed shell variable is still set. See [Upgrading to 3.0](#upgrading-to-30) and [SECURITY.md](SECURITY.md).
 
 > 🎉 **Now available as a Claude Desktop Extension!** Install with one click using the `.dxt` package - no developer tools or configuration required.
 
 ## Features
 
-- Execute shell commands through MCP on Windows, macOS, and Linux
-- Automatic platform detection and shell selection
-- Support for multiple shells:
-  - **Windows**: cmd.exe, PowerShell
-  - **macOS**: zsh, bash, sh
-  - **Linux**: bash, sh, zsh
-- Shell parsing disabled by default to eliminate command-injection risk, with an explicit opt-in mode for trusted workflows
-- Command whitelisting with security levels:
-  - **Safe**: Commands that can be executed without approval
-  - **Requires Approval**: Commands that need explicit approval before execution
-  - **Forbidden**: Commands that are explicitly blocked
-- Platform-specific command whitelists
-- Non-blocking approval workflow for potentially dangerous commands
-- Comprehensive logging system with file-based logs
-- Comprehensive command management tools
-- Platform information tool for diagnostics
+- Run allowlisted commands through MCP on Windows, macOS, and Linux
+- Automatic platform detection with a platform-specific command policy
+- No shell, ever: arguments reach the program exactly as given, so pipes, redirection, globbing, variables and `$(...)` are never interpreted
+- Per-command argument allowlists: any flag or operand a command's policy doesn't allow is refused
+- Programs are resolved only from fixed system directories, never from `PATH` or a path in the request
+- Three security levels:
+  - **Safe**: runs without approval, if every argument is allowed
+  - **Requires Approval**: runs only after a human approves it through MCP elicitation
+  - **Forbidden**: always refused
+- An immutable policy: no tool can change it, and the model cannot approve its own requests
+- A read-only `get_policy` tool so clients can see exactly what is allowed
+- File-based logging
 
 ## Installation
 
@@ -44,8 +42,7 @@ An MCP (Model Context Protocol) server for executing shell commands across multi
    - Click **"Add Extension"**
    - Select the downloaded `super-shell-mcp.dxt` file
 
-3. **Configure** (optional): Set custom shell path if needed
-4. **Start using** - The extension is ready to use immediately!
+3. **Start using** - The extension is ready to use immediately!
 
 ✅ **Benefits of DXT Installation:**
 - No developer tools required (Node.js, Python, etc.)
@@ -83,9 +80,8 @@ npm run build
 If you installed using the `.dxt` extension (Option 1), **you're ready to go!** No additional configuration needed. The extension handles everything automatically:
 
 - ✅ **Automatic startup** when Claude Desktop launches
-- ✅ **Platform detection** and appropriate shell selection  
-- ✅ **Built-in security** with command whitelisting and approval workflows
-- ✅ **Optional configuration** via Claude Desktop's extension settings
+- ✅ **Platform detection** with a platform-specific command policy
+- ✅ **Built-in security** with argument allowlists and human approval for risky commands
 
 ### For Manual Installation Users
 
@@ -154,23 +150,6 @@ If you prefer to use a local installation, add the following to your Roo Code MC
 }
 ```
 
-You can optionally provide a trusted shell and opt into shell parsing by setting environment variables instead of command-line flags:
-
-```json
-"super-shell": {
-  "command": "node",
-  "args": [
-    "/path/to/super-shell-mcp/build/index.js"
-  ],
-  "env": {
-    "CUSTOM_SHELL": "/usr/bin/bash",
-    "SUPER_SHELL_USE_SHELL": "true"
-  },
-  "alwaysAllow": [],
-  "disabled": false
-}
-```
-
 Windows 11 example:
 ```json
 "super-shell": {
@@ -181,10 +160,6 @@ Windows 11 example:
     "super-shell-mcp",
     "C:\\Users\\username"
   ],
-  "env": {
-    "CUSTOM_SHELL": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
-    "SUPER_SHELL_USE_SHELL": "true"
-  },
   "alwaysAllow": [],
   "disabled": false
 }
@@ -209,69 +184,64 @@ For Windows users, the configuration file is typically located at `%APPDATA%\Cla
 ### Platform-Specific Configuration
 
 #### Windows
-- Default shell: cmd.exe (or PowerShell if available)
+- Programs are resolved from `%SystemRoot%\System32` only (default `C:\Windows\System32`), as `.exe` files
 - Configuration paths:
   - Roo Code: `%APPDATA%\Code\User\globalStorage\rooveterinaryinc.roo-cline\settings\cline_mcp_settings.json`
   - Claude Desktop: `%APPDATA%\Claude\claude_desktop_config.json`
-- Shell path examples:
-  - cmd.exe: `C:\\Windows\\System32\\cmd.exe`
-  - PowerShell: `C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`
-  - PowerShell Core: `C:\\Program Files\\PowerShell\\7\\pwsh.exe`
 
 #### macOS
-- Default shell: /bin/zsh
+- Programs are resolved from `/bin`, `/usr/bin`, `/usr/sbin` and `/sbin` only
 - Configuration paths:
   - Roo Code: `~/Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-cline/settings/cline_mcp_settings.json`
   - Claude Desktop: `~/Library/Application Support/Claude/claude_desktop_config.json`
-- Shell path examples:
-  - zsh: `/bin/zsh`
-  - bash: `/bin/bash`
-  - sh: `/bin/sh`
 
 #### Linux
-- Default shell: /bin/bash (or $SHELL environment variable)
+- Programs are resolved from `/bin`, `/usr/bin`, `/usr/sbin` and `/sbin` only
 - Configuration paths:
   - Roo Code: `~/.config/Code/User/globalStorage/rooveterinaryinc.roo-cline/settings/cline_mcp_settings.json`
   - Claude Desktop: `~/.config/Claude/claude_desktop_config.json`
-- Shell path examples:
-  - bash: `/bin/bash`
-  - sh: `/bin/sh`
-  - zsh: `/usr/bin/zsh`
 
+### Environment Variables
 
-### Shell Execution Modes & Environment Variables
-
-Shell parsing is **disabled by default** for security. Customise behaviour with the following environment variables:
-
-- `SUPER_SHELL_USE_SHELL`: set to `true` (or `1/yes/on`) to enable shell parsing for trusted workflows. Omit or set to `false` to keep the safer default.
-- `CUSTOM_SHELL`: optional path to the shell executable used when shell parsing is enabled.
 - `SUPER_SHELL_COMMAND_TIMEOUT`: optional override (milliseconds) for the default 30s command timeout.
 
-> ⚠️ Enabling shell parsing reintroduces the risk of command injection. Only enable it when you fully trust the command source and payload.
+Removed in 3.0.0. If any of these is set, **the server refuses to start** and says why. Remove them from your configuration:
+
+- `SUPER_SHELL_USE_SHELL`
+- `SUPER_SHELL_ENABLE_SHELL`
+- `CUSTOM_SHELL`
+- `SUPER_SHELL_SHELL_PATH`
 
 Replace `/path/to/super-shell-mcp` with the actual path where you cloned the repository.
 
 > **Note**:
-> - For Roo Code: Setting `alwaysAllow` to an empty array `[]` is recommended for security reasons, as it will prompt for approval before executing any commands. If you want to allow specific commands without prompting, you can add their names to the array, for example: `"alwaysAllow": ["execute_command", "get_whitelist"]`.
+> - For Roo Code: Setting `alwaysAllow` to an empty array `[]` is recommended for security reasons, as it will prompt for approval before executing any commands. If you want to allow specific commands without prompting, you can add their names to the array, for example: `"alwaysAllow": ["get_policy", "get_platform_info"]`.
 > - For Claude Desktop: Setting `alwaysAllow` to `false` is recommended for security reasons. Claude Desktop uses a boolean value instead of an array, where `false` means all commands require approval and `true` means all commands are allowed without prompting.
 >
-> **Important**: The `alwaysAllow` parameter is processed by the MCP client (Roo Code or Claude Desktop), not by the Super Shell MCP server itself. The server will work correctly with either format, as the client handles the approval process before sending requests to the server.
+> **Important**: The `alwaysAllow` parameter is processed by the MCP client (Roo Code or Claude Desktop), not by the Super Shell MCP server itself. It controls whether the client asks before calling a tool at all. It is separate from the server's own approval step for `requires_approval` commands, which always asks through MCP elicitation (see [Approval](#approval)).
 
 ### Available Tools
-The server exposes the following MCP tools:
+The server exposes three MCP tools. None of them can change the policy.
 
 #### `get_platform_info`
 
-Get information about the current platform and shell.
+Read-only. Reports the platform and confirms that commands never run through a shell.
 
 ```json
 {}
 ```
 
+#### `get_policy`
+
+Read-only. Returns the effective policy: every command, its security level, the arguments it accepts, and the trusted program directories. `"args": null` means the command accepts no arguments.
+
+```json
+{}
+```
 
 #### `execute_command`
 
-Execute a shell command on the current platform.
+Runs a command from the policy. `command` must be a bare name such as `ls`; a path like `/bin/ls` or `./ls` is refused. Each entry in `args` is passed to the program as-is.
 
 ```json
 {
@@ -280,160 +250,83 @@ Execute a shell command on the current platform.
 }
 ```
 
-#### `get_whitelist`
+A command that exits with a non-zero status is reported as an error that keeps its exit code, stdout and stderr. Output over 1 MiB, or a run longer than the timeout, stops the command.
 
-Get the list of whitelisted commands.
+## Command Policy
 
-```json
-{}
-```
+The policy is built into the server, chosen by platform at startup, and fixed for the life of the process. Every request is checked in this order, and the first failure refuses it:
 
-#### `add_to_whitelist`
+1. **Bare name.** No `/`, `\`, `:` or NUL, and not empty.
+2. **In the policy.** Unknown commands are refused.
+3. **Not forbidden.**
+4. **Arguments allowed.** Every flag must be on the command's list. Short flags may be combined only if every letter is allowed (`-la`). A value-taking flag's value must match its pattern (`-n 5`, `-n5`). Long options must match exactly. `--` ends option parsing. GNU-style permutation is accounted for, so a flag after an operand is still checked. A command without an argument list accepts no arguments. **A disallowed argument is refused outright. It is never sent for approval.**
+5. **Program resolved.** The name is looked up only in the trusted system directories (`/bin`, `/usr/bin`, `/usr/sbin`, `/sbin`, or `%SystemRoot%\System32` on Windows). On macOS and Linux, the resolved file and every directory above it must be owned by root and not writable by anyone else. User-writable locations such as `/usr/local/bin` or `/opt/homebrew/bin` are never used.
+6. **Approved, if required.** See [Approval](#approval).
 
-Add a command to the whitelist.
+The program then runs with no shell, a minimal constructed environment (`PATH` set to the trusted directories), stdin closed, a timeout and an output limit.
 
-```json
-{
-  "command": "python3",
-  "securityLevel": "safe",
-  "description": "Run Python 3 scripts"
-}
-```
+### Approval
 
-#### `update_security_level`
+A `requires_approval` command runs only when **both** of these hold:
 
-Update the security level of a whitelisted command.
+- the connected MCP client declared the **`elicitation`** capability, and
+- the human ticks "Run this command" and accepts in the client's prompt. The prompt shows the exact program path, every argument and the working directory.
 
-```json
-{
-  "command": "python3",
-  "securityLevel": "requires_approval"
-}
-```
+If the client has no elicitation support, or the human declines, cancels, accepts without ticking the box, or doesn't answer within 10 minutes, the command is refused and nothing runs. The model has no tool for approving anything, and `sampling` is never treated as approval. If your client doesn't support elicitation, approval-gated commands are unavailable but safe commands still work.
 
-#### `remove_from_whitelist`
+## Default Commands
 
-Remove a command from the whitelist.
+Use `get_policy` for the full argument lists. Recursion is not allowed for any default command.
 
-```json
-{
-  "command": "python3"
-}
-```
+### macOS / Linux
 
-#### `get_pending_commands`
+| Command | Level | Allowed flags (operands are allowed unless noted) |
+|---|---|---|
+| `echo` | Safe | `-n` |
+| `ls` | Safe | `-1 -A -F -a -d -h -l -r -t` (no `-R`) |
+| `pwd` | Safe | none, no operands |
+| `wc` | Safe | `-l -w -c -m` |
+| `cat` | Requires approval | `-n -b -s` |
+| `head` | Requires approval | `-n N`, `-c N` |
+| `tail` | Requires approval | `-n N`, `-c N` (no follow mode) |
+| `grep` | Requires approval | `-i -n -v -c -l -L -w -x -E -F -h -H -o -q -s`, `-A/-B/-C/-m N`, `-e PATTERN` (no `-r`, `-R`, `-d`, `-f`) |
+| `mv` | Requires approval | `-n -v` |
+| `cp` | Requires approval | `-n -p -v` (no recursion) |
+| `mkdir` | Requires approval | `-p -v` |
+| `touch` | Requires approval | `-c` |
+| `chmod`, `chown` | Requires approval | none (no recursion) |
+| `rm`, `sudo` | Forbidden | |
 
-Get the list of commands pending approval.
+`cat`, `head`, `tail` and `grep` need approval because they can print any file you can read. `find` is not in the policy: its `-exec`, `-delete` and similar actions make it a general way to run other programs.
 
-```json
-{}
-```
+### Windows
 
-#### `approve_command`
+Only real executables in `System32` are offered. cmd.exe builtins (`dir`, `type`, `cd`, `ver`, `echo`, `copy`, `move`, `rename`, `mkdir`, `rmdir`) can't run without a shell, so they are not available. Flags accept `/` or `-` and are case-insensitive.
 
-Approve a pending command.
-
-```json
-{
-  "commandId": "command-uuid-here"
-}
-```
-
-#### `deny_command`
-
-Deny a pending command.
-
-```json
-{
-  "commandId": "command-uuid-here",
-  "reason": "This command is potentially dangerous"
-}
-```
-
-## Default Whitelisted Commands
-
-The server includes platform-specific command whitelists that are automatically selected based on the detected platform.
-
-### Common Safe Commands (All Platforms)
-
-- `echo` - Print text to standard output
-
-### Unix-like Safe Commands (macOS/Linux)
-
-- `ls` - List directory contents
-- `pwd` - Print working directory
-- `echo` - Print text to standard output
-- `cat` - Concatenate and print files
-- `grep` - Search for patterns in files
-- `find` - Find files in a directory hierarchy
-- `cd` - Change directory
-- `head` - Output the first part of files
-- `tail` - Output the last part of files
-- `wc` - Print newline, word, and byte counts
-
-### Windows-specific Safe Commands
-
-- `dir` - List directory contents
-- `type` - Display the contents of a text file
-- `findstr` - Search for strings in files
-- `where` - Locate programs
-- `whoami` - Display current user
-- `hostname` - Display computer name
-- `ver` - Display operating system version
-### Commands Requiring Approval
-
-#### Windows Commands Requiring Approval
-
-- `copy` - Copy files
-- `move` - Move files
-- `mkdir` - Create directories
-- `rmdir` - Remove directories
-- `rename` - Rename files
-- `attrib` - Change file attributes
-
-#### Unix Commands Requiring Approval
-
-
-- `mv` - Move (rename) files
-- `cp` - Copy files and directories
-- `mkdir` - Create directories
-- `touch` - Change file timestamps or create empty files
-- `chmod` - Change file mode bits
-- `chown` - Change file owner and group
-
-### Forbidden Commands
-
-#### Windows Forbidden Commands
-
-- `del` - Delete files
-- `erase` - Delete files
-- `format` - Format a disk
-- `runas` - Execute a program as another user
-
-#### Unix Forbidden Commands
-
-- `rm` - Remove files or directories
-- `sudo` - Execute a command as another user
+| Command | Level | Allowed flags |
+|---|---|---|
+| `where` | Safe | `/Q /F /T` (no `/R`) |
+| `whoami` | Safe | `/USER /GROUPS /PRIV /ALL /UPN /FQDN /LOGONID`, no operands |
+| `hostname` | Safe | none, no operands |
+| `findstr` | Requires approval | `/B /E /L /R /I /X /V /N /M /O`, `/C:string` (no `/S`, `/F:`, `/G:`, `/D:`) |
+| `attrib` | Requires approval | `+R -R +A -A` (no `/S`) |
+| `del`, `erase`, `format`, `runas` | Forbidden | |
 
 ## Security Considerations
 
-- All commands are executed with the permissions of the user running the MCP server
-- Commands requiring approval are held in a queue until explicitly approved
-- Forbidden commands are never executed
-- The server uses Node.js's `execFile` instead of `exec` to prevent shell injection
-- Arguments are validated against allowed patterns when specified
+- Commands run with the permissions of the user running the MCP server.
+- Commands never run through a shell.
+- The policy is fixed at startup. There is no tool or API to change it at runtime. To change it, you change the source and rebuild.
+- There is no path confinement yet, so an approved reader can read any file the user can read. Approve accordingly.
+- See [SECURITY.md](SECURITY.md) for how to report a vulnerability and for the known limits.
 
-## Extending the Whitelist
+## Upgrading to 3.0
 
-You can extend the whitelist by using the `add_to_whitelist` tool. For example:
-
-```json
-{
-  "command": "npm",
-  "securityLevel": "requires_approval",
-  "description": "Node.js package manager"
-}
-```
+- **Removed tools:** `get_whitelist` (use `get_policy`), `add_to_whitelist`, `update_security_level`, `remove_from_whitelist`, `get_pending_commands`, `approve_command`, `deny_command`.
+- **Removed shell mode:** `SUPER_SHELL_USE_SHELL`, `SUPER_SHELL_ENABLE_SHELL`, `CUSTOM_SHELL` and `SUPER_SHELL_SHELL_PATH` now stop the server at startup. Delete them from your client configuration.
+- **Approval now uses MCP elicitation.** Commands that used to be queued are now asked about in your client, or refused if it can't ask.
+- **Stricter defaults:** `find`, `cd` and the Windows cmd builtins are gone. `cat`, `head`, `tail`, `grep` and `findstr` now need approval. Every command has an argument allowlist.
+- **Commands must be bare names.** `/bin/ls` is refused; use `ls`.
 
 ## NPM Package Information
 
@@ -518,37 +411,37 @@ These practices ensure the MCP server can be started automatically by the MCP cl
 
 #### Windows-Specific Issues
 
-1. **PowerShell Script Execution Policy**
-   - **Issue**: PowerShell may block script execution with the error "Execution of scripts is disabled on this system"
-   - **Solution**: Run PowerShell as Administrator and execute `Set-ExecutionPolicy RemoteSigned` or use the `-ExecutionPolicy Bypass` parameter when configuring the shell
-
-2. **Path Separators**
+1. **Path Separators**
    - **Issue**: Windows uses backslashes (`\`) in paths, which need to be escaped in JSON
-   - **Solution**: Use double backslashes (`\\`) in JSON configuration files, e.g., `C:\\Windows\\System32\\cmd.exe`
+   - **Solution**: Use double backslashes (`\\`) in JSON configuration files, e.g., `C:\\Program Files\\nodejs\\node.exe`
 
-3. **Command Not Found**
+2. **Command Not Found**
    - **Issue**: Windows doesn't have Unix commands like `ls`, `grep`, etc.
-   - **Solution**: Use Windows equivalents (`dir` instead of `ls`, `findstr` instead of `grep`)
+   - **Solution**: Use the Windows commands in the policy (`where`, `findstr`). cmd.exe builtins such as `dir` and `type` are not available, because they need a shell
 
 #### macOS/Linux-Specific Issues
 
-1. **Shell Permissions**
-   - **Issue**: Permission denied when executing commands
-   - **Solution**: Ensure the shell has appropriate permissions with `chmod +x /path/to/shell`
-
-2. **Environment Variables**
-   - **Issue**: Environment variables not available in MCP server
-   - **Solution**: Set environment variables in the shell's profile file (`.zshrc`, `.bashrc`, etc.)
+1. **Program not found or refused**
+   - **Issue**: `Program 'x' was not found in the trusted directories`, or a refusal that names an owner or a writable directory
+   - **Solution**: The program must sit in `/bin`, `/usr/bin`, `/usr/sbin` or `/sbin`, and that location must be root-owned and not writable by others. Programs installed under `/usr/local/bin` or `/opt/homebrew/bin` are not used.
 
 ### General Troubleshooting
 
-1. **Shell Detection Issues**
-   - **Issue**: Server fails to detect the correct shell
-   - **Solution**: Explicitly specify the shell path in the configuration
+1. **Server exits at startup saying shell execution was removed**
+   - **Issue**: A removed shell variable is still set in your MCP configuration
+   - **Solution**: Delete `SUPER_SHELL_USE_SHELL`, `SUPER_SHELL_ENABLE_SHELL`, `CUSTOM_SHELL` and `SUPER_SHELL_SHELL_PATH` from the server's `env`
 
 2. **Command Execution Timeout**
    - **Issue**: Commands taking too long and timing out
-   - **Solution**: Increase the timeout value in the command service constructor
+   - **Solution**: Set `SUPER_SHELL_COMMAND_TIMEOUT` (milliseconds)
+
+3. **"requires approval ... did not declare the 'elicitation' capability"**
+   - **Issue**: Your MCP client can't ask you to approve a command
+   - **Solution**: Use a client that supports MCP elicitation for approval-gated commands. Safe commands still work.
+
+4. **"Argument ... is not permitted"**
+   - **Issue**: A flag or operand isn't on that command's allowlist
+   - **Solution**: Check `get_policy` for what the command accepts
 
 ### Logging System
 
@@ -558,7 +451,7 @@ The server includes a comprehensive logging system that writes logs to a file fo
    - Default: `logs/super-shell-mcp.log` in the server's directory
    - The logs directory is created automatically and tracked by Git (with a .gitkeep file)
    - Log files themselves are excluded from Git via .gitignore
-   - Contains detailed information about server operations, command execution, and approval workflow
+   - Contains detailed information about server operations, command execution, and refusals
 
 2. **Log Levels**
    - **INFO**: General operational information
@@ -578,12 +471,8 @@ The server includes a comprehensive logging system that writes logs to a file fo
 4. **Log Content**
    - Server startup and configuration
    - Command execution requests and results
-   - Approval workflow events (pending, approved, denied)
+   - Refusals and their reasons
    - Error conditions and troubleshooting information
-
-3. **Whitelist Management**
-   - **Issue**: Need to add custom commands to whitelist
-   - **Solution**: Use the `add_to_whitelist` tool to add commands specific to your environment
 
 ## Known Issues
 
@@ -601,8 +490,8 @@ Error: Expected array, received string
 ```javascript
 // This fails in Android Studio Otter 2
 execute_command(
-  command = "git",
-  args = ["add", "."]  // Sent as string '["add", "."]' instead of array
+  command = "ls",
+  args = ["-l", "."]  // Sent as string '["-l", "."]' instead of array
 )
 ```
 
