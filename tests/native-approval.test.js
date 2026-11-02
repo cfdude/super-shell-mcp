@@ -5,7 +5,7 @@
  * a harmless stand-in program (/bin/sleep) through the real runner. The one real dialog
  * test lives in tests/real/ and runs only via `npm run test:real-dialog`.
  */
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn as nodeSpawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -27,7 +27,14 @@ import {
   runHelper,
   windowsDialogInvocation,
 } from '../build/native-approval.js';
-import { CommandService, stopAllChildren } from '../build/services/command-service.js';
+import {
+  CommandService,
+  stopAllChildren,
+  stopChild,
+  track,
+} from '../build/services/command-service.js';
+
+const AbortController = globalThis.AbortController;
 
 const POSIX = process.platform !== 'win32';
 const ptest = POSIX ? test : test.skip;
@@ -193,6 +200,7 @@ describe('helper result parsing: only the exact approval string approves', () =>
     ['approval text but killed by a signal', { ...ok(MAC_YES), code: null, signal: 'SIGKILL' }, false],
     ['approval text after the server timer fired', { ...ok(MAC_YES), timedOut: true }, false],
     ['approval text with a spawn error', { ...ok(MAC_YES), error: 'spawn EACCES' }, false],
+    ['approval text after the call was cancelled', { ...ok(MAC_YES), aborted: true }, false],
     ['extra text after', ok(`${MAC_YES} extra`), false],
     ['extra text before', ok(`x ${MAC_YES}`), false],
     ['second line', ok(`${MAC_YES}\nbutton returned:Deny, gave up:false`), false],
@@ -212,6 +220,7 @@ describe('helper result parsing: only the exact approval string approves', () =>
     ['approve', ok('approve'), false],
     ['APPROVE with a non-zero exit', { ...ok('APPROVE'), code: 1 }, false],
     ['APPROVE after the server timer fired', { ...ok('APPROVE'), timedOut: true }, false],
+    ['APPROVE after the call was cancelled', { ...ok('APPROVE'), aborted: true }, false],
     ['the macOS approval string', ok(MAC_YES), false],
   ];
   test.each(winCases)('win32: %s', (_label, outcome, expected) => {
@@ -359,6 +368,117 @@ describe('native approver', () => {
   });
 });
 
+describe('native approver: cancellation', () => {
+  const verifyHelper = (inv) => inv.program;
+  const killed = { code: null, signal: 'SIGKILL', stdout: '', stderr: '', timedOut: false, aborted: true };
+
+  /** A runner whose helpers stay up until resolved by hand or aborted. */
+  function heldRunner() {
+    const pending = [];
+    const run = (invocation, killAfterMs, options) =>
+      new Promise((resolve) => {
+        const entry = { invocation, options, resolve, aborted: false };
+        options?.signal?.addEventListener('abort', () => {
+          entry.aborted = true;
+          resolve(killed);
+        });
+        pending.push(entry);
+      });
+    run.pending = pending;
+    return run;
+  }
+
+  test('the runner gets the signal; an abort during the dialog kills it and denies', async () => {
+    const run = heldRunner();
+    const approve = createNativeApprover({ platform: 'darwin', env: {}, run, verifyHelper });
+    const controller = new AbortController();
+    const answer = approve(request, { signal: controller.signal });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(run.pending).toHaveLength(1);
+    expect(run.pending[0].options.signal).toBe(controller.signal);
+    controller.abort();
+    await expect(answer).resolves.toBe(false);
+    expect(run.pending[0].aborted).toBe(true);
+  });
+
+  test('an Approve that arrives after the abort still denies', async () => {
+    const pending = [];
+    const run = () => new Promise((resolve) => pending.push(resolve));
+    const approve = createNativeApprover({ platform: 'darwin', env: {}, run, verifyHelper });
+    const controller = new AbortController();
+    const answer = approve(request, { signal: controller.signal });
+    await new Promise((r) => setTimeout(r, 20));
+    controller.abort();
+    pending[0](ok(MAC_YES));
+    await expect(answer).resolves.toBe(false);
+  });
+
+  test('a queued dialog cancelled before its turn is never shown, and is answered at once', async () => {
+    const run = heldRunner();
+    const approve = createNativeApprover({ platform: 'darwin', env: {}, run, verifyHelper });
+    const first = approve({ ...request, args: ['first'] });
+    const controller = new AbortController();
+    const second = approve({ ...request, args: ['second'] }, { signal: controller.signal });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(run.pending).toHaveLength(1);
+
+    controller.abort();
+    // Denied while the first dialog is still up, not when it closes.
+    await expect(second).resolves.toBe(false);
+    expect(run.pending).toHaveLength(1);
+
+    run.pending[0].resolve(ok(MAC_YES));
+    await expect(first).resolves.toBe(true);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(run.pending).toHaveLength(1);
+  });
+
+  test('the queue keeps working after a cancelled request', async () => {
+    const run = heldRunner();
+    const approve = createNativeApprover({ platform: 'darwin', env: {}, run, verifyHelper });
+    const controller = new AbortController();
+    const cancelled = approve(request, { signal: controller.signal });
+    await new Promise((r) => setTimeout(r, 20));
+    controller.abort();
+    await expect(cancelled).resolves.toBe(false);
+    const next = approve({ ...request, args: ['next'] });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(run.pending).toHaveLength(2);
+    expect(run.pending[1].invocation.args[3]).toContain('"next"');
+    run.pending[1].resolve(ok(MAC_YES));
+    await expect(next).resolves.toBe(true);
+  });
+
+  test('an already-cancelled request is denied without verifying or running the helper', async () => {
+    const run = heldRunner();
+    let verified = 0;
+    const approve = createNativeApprover({
+      platform: 'darwin',
+      env: {},
+      run,
+      verifyHelper: (inv) => {
+        verified += 1;
+        return inv.program;
+      },
+    });
+    const controller = new AbortController();
+    controller.abort();
+    await expect(approve(request, { signal: controller.signal })).resolves.toBe(false);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(run.pending).toHaveLength(0);
+    expect(verified).toBe(0);
+  });
+
+  test('an oversized request is still refused with its reason, even when cancelled', async () => {
+    const run = heldRunner();
+    const approve = createNativeApprover({ platform: 'darwin', env: {}, run, verifyHelper });
+    const controller = new AbortController();
+    controller.abort();
+    const many = { ...request, args: Array.from({ length: 25 }, (_, i) => `f${i}`) };
+    await expect(approve(many, { signal: controller.signal })).rejects.toThrow(DialogTooLargeError);
+  });
+});
+
 describe('helper process hygiene', () => {
   function fakeChild() {
     const child = new EventEmitter();
@@ -484,5 +604,135 @@ describe('helper process hygiene', () => {
     );
     expect(outcome.timedOut).toBe(true);
     expect(outcome.signal).toBe('SIGKILL');
+  });
+
+  test('an abort stops the helper; the outcome is aborted and never an approval', async () => {
+    const child = fakeChild();
+    const stopped = [];
+    const controller = new AbortController();
+    const spawn = () => {
+      setImmediate(() => child.stdout.emit('data', Buffer.from(MAC_YES)));
+      return child;
+    };
+    const pending = runHelper(
+      inv('darwin'),
+      60000,
+      {
+        spawn,
+        track: () => {},
+        stop: (c) => {
+          stopped.push(c);
+          c.kill('SIGKILL');
+        },
+      },
+      controller.signal
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    controller.abort();
+    const outcome = await pending;
+    expect(stopped).toEqual([child]);
+    expect(outcome.aborted).toBe(true);
+    expect(outcome.timedOut).toBe(false);
+    expect(isHelperApproval('darwin', outcome)).toBe(false);
+  });
+
+  test('an already-aborted signal never spawns the helper', async () => {
+    let spawned = 0;
+    const controller = new AbortController();
+    controller.abort();
+    const outcome = await runHelper(
+      inv('darwin'),
+      60000,
+      {
+        spawn: () => {
+          spawned += 1;
+          return fakeChild();
+        },
+        track: () => {},
+        stop: () => {},
+      },
+      controller.signal
+    );
+    expect(spawned).toBe(0);
+    expect(outcome.aborted).toBe(true);
+    expect(isHelperApproval('darwin', outcome)).toBe(false);
+  });
+
+  ptest('a real helper process is killed when the call is aborted', async () => {
+    const controller = new AbortController();
+    const started = Date.now();
+    const pending = runHelper(
+      { program: '/bin/sleep', args: ['30'], env: { PATH: '/bin' }, platform: process.platform },
+      60000,
+      undefined,
+      controller.signal
+    );
+    await new Promise((r) => setTimeout(r, 100));
+    controller.abort();
+    const outcome = await pending;
+    expect(outcome.signal).toBe('SIGKILL');
+    expect(outcome.aborted).toBe(true);
+    expect(Date.now() - started).toBeLessThan(5000);
+  });
+});
+
+/**
+ * The real dialog helper, osascript, run with a script that shows nothing (`delay 30`).
+ * Each kill path the server uses must leave no process in the helper's process group.
+ */
+describe('osascript helper leaves nothing behind (no UI: delay script)', () => {
+  const MAC = process.platform === 'darwin';
+  const mtest = MAC ? test : test.skip;
+  const groupMembers = (pgid) =>
+    execFileSync('/bin/ps', ['-axo', 'pid=,pgid=,command='], { encoding: 'utf8' })
+      .split('\n')
+      .map((l) => l.trim().split(/\s+/))
+      .filter((f) => Number(f[1]) === pgid)
+      .map((f) => f.join(' '));
+
+  async function runDelay(killAfterMs, signal, killWhileRunning) {
+    let child;
+    const deps = {
+      spawn: (program, args, options) => {
+        child = nodeSpawn(program, args, options);
+        return child;
+      },
+      track,
+      stop: (c) => stopChild(c),
+    };
+    const pending = runHelper(
+      { program: '/usr/bin/osascript', args: ['-e', 'delay 30'], env: { PATH: '/usr/bin:/bin' }, platform: 'darwin' },
+      killAfterMs,
+      deps,
+      signal
+    );
+    await new Promise((r) => setTimeout(r, 300));
+    // The check itself must see the helper while it runs, or "nothing left" means nothing.
+    const during = groupMembers(child.pid);
+    expect(during.some((l) => l.includes('/usr/bin/osascript -e delay 30'))).toBe(true);
+    killWhileRunning();
+    const outcome = await pending;
+    return { outcome, pgid: child.pid };
+  }
+
+  mtest('killed on abort: group empty afterwards', async () => {
+    const controller = new AbortController();
+    const { outcome, pgid } = await runDelay(60000, controller.signal, () => controller.abort());
+    expect(outcome.aborted).toBe(true);
+    expect(outcome.signal).toBe('SIGKILL');
+    expect(groupMembers(pgid)).toEqual([]);
+  });
+
+  mtest('killed by the server timer: group empty afterwards', async () => {
+    const { outcome, pgid } = await runDelay(600, undefined, () => {});
+    expect(outcome.timedOut).toBe(true);
+    expect(outcome.signal).toBe('SIGKILL');
+    expect(groupMembers(pgid)).toEqual([]);
+  });
+
+  mtest('killed by server shutdown (stopAllChildren): group empty afterwards', async () => {
+    const { outcome, pgid } = await runDelay(60000, undefined, () => stopAllChildren());
+    expect(outcome.signal).toBe('SIGKILL');
+    expect(groupMembers(pgid)).toEqual([]);
   });
 });

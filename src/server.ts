@@ -168,7 +168,7 @@ class SuperShellMcpServer {
   private setupRequestHandlers(): void {
     this.server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: this.tools() }));
 
-    this.server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    this.server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
       const { name, arguments: args } = request.params;
 
       try {
@@ -176,7 +176,9 @@ class SuperShellMcpServer {
           case 'get_platform_info':
             return this.handleGetPlatformInfo();
           case 'execute_command':
-            return await this.handleExecuteCommand(args);
+            // Aborted on notifications/cancelled (also sent on a client-side request
+            // timeout) and on disconnect: withdraws approval and kills the command.
+            return await this.handleExecuteCommand(args, extra.signal);
           case 'get_policy':
             return this.json(this.commandService.getPolicy());
           default:
@@ -193,12 +195,12 @@ class SuperShellMcpServer {
     });
   }
 
-  private async handleExecuteCommand(args: unknown) {
+  private async handleExecuteCommand(args: unknown, signal: AbortSignal) {
     const { command, args: commandArgs = [] } = ExecuteSchema.parse(args);
     logger.debug(`[execute_command] ${JSON.stringify({ command, args: commandArgs })}`);
 
     try {
-      const result = await this.commandService.executeCommand(command, commandArgs);
+      const result = await this.commandService.executeCommand(command, commandArgs, { signal });
       return {
         content: [
           { type: 'text', text: result.stdout },

@@ -52,11 +52,20 @@ export interface ApprovalRequest {
   cwd: string;
 }
 
+/** Per-request options passed to an approver. */
+export interface ApprovalOptions {
+  /**
+   * Aborted when the client cancels or times out the tool call. The approver must then
+   * withdraw the question (close the dialog, cancel the elicitation) and refuse.
+   */
+  signal?: AbortSignal;
+}
+
 /**
  * Asks a human whether a REQUIRES_APPROVAL command may run. Resolves true only on an
  * explicit approval; any other outcome, including a thrown error, refuses.
  */
-export type Approver = (request: ApprovalRequest) => Promise<boolean>;
+export type Approver = (request: ApprovalRequest, options?: ApprovalOptions) => Promise<boolean>;
 
 /** Thrown when no human approval channel exists, so approval cannot be requested. */
 export class ApprovalUnavailableError extends Error {}
@@ -212,6 +221,118 @@ export function track(child: ChildProcess): void {
   child.once('close', () => liveChildren.delete(child));
 }
 
+/** Options for one executeCommand call. */
+export interface ExecuteOptions {
+  /** Run-time limit in ms (default: the service's defaultTimeout). */
+  timeout?: number;
+  /** Aborted when the client cancels or times out the tool call. */
+  signal?: AbortSignal;
+}
+
+/** @throws Error when the call's signal has aborted: the command must not proceed */
+function assertNotCancelled(command: string, signal: AbortSignal | undefined, when: string): void {
+  if (signal?.aborted) {
+    throw new Error(`Command '${command}' was cancelled by the client ${when}; not run.`);
+  }
+}
+
+/** One program to run, fully resolved and checked. */
+export interface RunChildOptions {
+  command: string;
+  program: string;
+  args: readonly string[];
+  cwd: string;
+  env: Record<string, string>;
+  timeout: number;
+  maxBuffer: number;
+  /** Aborting it kills the program (its process group on POSIX). */
+  signal?: AbortSignal;
+}
+
+/**
+ * Run a resolved program with the options from childSpawnOptions, a constructed
+ * environment, bounded output and a bounded run time. Callers do every policy check
+ * first; this only runs. A signal already aborted means the program is never started.
+ */
+export function runChild(options: RunChildOptions): Promise<CommandResult> {
+  const { command, program, args, cwd, env, timeout, maxBuffer, signal } = options;
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(
+        new CommandExecutionError(
+          `Command '${command}' was cancelled by the client before it started; not run.`,
+          null,
+          null,
+          '',
+          ''
+        )
+      );
+      return;
+    }
+    const child = spawn(program, [...args], childSpawnOptions(command, cwd, env));
+    track(child);
+
+    const out: Buffer[] = [];
+    const err: Buffer[] = [];
+    let outBytes = 0;
+    let errBytes = 0;
+    let failure: string | null = null;
+
+    const stop = (why: string) => {
+      if (failure === null) {
+        failure = why;
+        stopChild(child);
+      }
+    };
+    const timer = setTimeout(() => stop(`timed out after ${timeout} ms`), timeout);
+    const onAbort = () => stop('cancelled by the client');
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    };
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      outBytes += chunk.length;
+      if (outBytes > maxBuffer) return stop(`output exceeded the ${maxBuffer}-byte limit`);
+      out.push(chunk);
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      errBytes += chunk.length;
+      if (errBytes > maxBuffer) return stop(`error output exceeded the ${maxBuffer}-byte limit`);
+      err.push(chunk);
+    });
+
+    child.on('error', (error) => {
+      cleanup();
+      reject(
+        new CommandExecutionError(`Failed to start '${command}': ${error.message}`, null, null, '', '')
+      );
+    });
+
+    child.on('close', (code, signalName) => {
+      cleanup();
+      const stdout = Buffer.concat(out).toString('utf8');
+      const stderr = Buffer.concat(err).toString('utf8');
+      if (failure === null && code === 0) {
+        resolve({ stdout, stderr, exitCode: 0 });
+        return;
+      }
+      const reason =
+        failure ?? (code !== null ? `exit code ${code}` : `terminated by signal ${signalName}`);
+      reject(
+        new CommandExecutionError(
+          `Command '${command}' failed (${reason})${stderr.trim() ? `: ${stderr.trim()}` : ''}`,
+          code,
+          signalName,
+          stdout,
+          stderr
+        )
+      );
+    });
+  });
+}
+
 /**
  * Service for executing allowlisted commands.
  *
@@ -280,9 +401,10 @@ export class CommandService {
   }
 
   /**
-   * Ask the approval channel. Anything but an explicit `true` refuses.
+   * Ask the approval channel. Anything but an explicit `true` refuses, and so does any
+   * answer once the call has been cancelled.
    */
-  private async requestApproval(request: ApprovalRequest): Promise<void> {
+  private async requestApproval(request: ApprovalRequest, signal?: AbortSignal): Promise<void> {
     if (!this.approver) {
       throw new ApprovalUnavailableError(
         `Command '${request.command}' requires approval, but no approval channel is available ` +
@@ -291,12 +413,14 @@ export class CommandService {
     }
     let approved = false;
     try {
-      approved = (await this.approver(request)) === true;
+      approved = (await this.approver(request, { signal })) === true;
     } catch (error) {
       if (error instanceof ApprovalUnavailableError) throw error;
+      assertNotCancelled(request.command, signal, 'during approval');
       const reason = error instanceof Error ? error.message : String(error);
       throw new Error(`Command '${request.command}' was not approved (${reason}). Refusing.`);
     }
+    assertNotCancelled(request.command, signal, 'during approval');
     if (!approved) {
       throw new Error(`Command '${request.command}' was not approved: denied by the user.`);
     }
@@ -306,15 +430,17 @@ export class CommandService {
    * Execute a command
    * @param command A bare command name from the policy
    * @param args Command arguments, passed to the program unmodified
-   * @param options Additional options
+   * @param options `timeout` in ms; `signal`, aborted when the client cancels the call,
+   *   withdraws a pending approval, refuses to start the program, or kills it
    * @returns Promise resolving to command output when the command exits with status 0
    */
   public async executeCommand(
     command: string,
     args: string[] = [],
-    options: { timeout?: number } = {}
+    options: ExecuteOptions = {}
   ): Promise<CommandResult> {
     assertBareName(command);
+    assertNotCancelled(command, options.signal, 'before it was checked');
 
     const entry = this.lookup(command);
     if (!entry) {
@@ -355,16 +481,19 @@ export class CommandService {
     args: string[],
     resolved: { program: string; resolvedFrom: string },
     cwd: string,
-    options: { timeout?: number }
+    options: ExecuteOptions
   ): Promise<CommandResult> {
     if (entry.securityLevel === CommandSecurityLevel.REQUIRES_APPROVAL) {
-      await this.requestApproval({
-        command,
-        program: resolved.program,
-        resolvedFrom: resolved.resolvedFrom,
-        args: [...args],
-        cwd,
-      });
+      await this.requestApproval(
+        {
+          command,
+          program: resolved.program,
+          resolvedFrom: resolved.resolvedFrom,
+          args: [...args],
+          cwd,
+        },
+        options.signal
+      );
       // Re-resolve after the human answered: what runs must be what was approved.
       const again = resolveProgram(command, this.trustedDirs);
       if (again.program !== resolved.program) {
@@ -376,87 +505,23 @@ export class CommandService {
 
     // Approval can take minutes: check operands again immediately before the program starts.
     this.checkSpecialFiles(entry, checkArguments(entry, args), cwd);
-    return this.run(command, resolved.program, args, cwd, options.timeout || this.defaultTimeout);
+    // Last check before the program starts: an approval that outlived its call never runs.
+    assertNotCancelled(command, options.signal, 'after approval');
+    return runChild({
+      command,
+      program: resolved.program,
+      args,
+      cwd,
+      env: buildChildEnv(this.trustedDirs),
+      timeout: options.timeout || this.defaultTimeout,
+      maxBuffer: this.maxBuffer,
+      signal: options.signal,
+    });
   }
 
   private checkSpecialFiles(entry: CommandPolicyEntry, operands: string[], cwd: string): void {
     if (process.platform !== 'win32') {
       assertNoSpecialFileOperands(entry, operands, cwd);
     }
-  }
-
-  /**
-   * Run a resolved program with the options from childSpawnOptions, a constructed
-   * environment, bounded output and a bounded run time.
-   */
-  private run(
-    command: string,
-    program: string,
-    args: readonly string[],
-    cwd: string,
-    timeout: number
-  ): Promise<CommandResult> {
-    const maxBuffer = this.maxBuffer;
-    return new Promise((resolve, reject) => {
-      const child = spawn(
-        program,
-        [...args],
-        childSpawnOptions(command, cwd, buildChildEnv(this.trustedDirs))
-      );
-      track(child);
-
-      const out: Buffer[] = [];
-      const err: Buffer[] = [];
-      let outBytes = 0;
-      let errBytes = 0;
-      let failure: string | null = null;
-
-      const stop = (why: string) => {
-        if (failure === null) {
-          failure = why;
-          stopChild(child);
-        }
-      };
-      const timer = setTimeout(() => stop(`timed out after ${timeout} ms`), timeout);
-
-      child.stdout?.on('data', (chunk: Buffer) => {
-        outBytes += chunk.length;
-        if (outBytes > maxBuffer) return stop(`output exceeded the ${maxBuffer}-byte limit`);
-        out.push(chunk);
-      });
-      child.stderr?.on('data', (chunk: Buffer) => {
-        errBytes += chunk.length;
-        if (errBytes > maxBuffer) return stop(`error output exceeded the ${maxBuffer}-byte limit`);
-        err.push(chunk);
-      });
-
-      child.on('error', (error) => {
-        clearTimeout(timer);
-        reject(
-          new CommandExecutionError(`Failed to start '${command}': ${error.message}`, null, null, '', '')
-        );
-      });
-
-      child.on('close', (code, signal) => {
-        clearTimeout(timer);
-        const stdout = Buffer.concat(out).toString('utf8');
-        const stderr = Buffer.concat(err).toString('utf8');
-        if (failure === null && code === 0) {
-          resolve({ stdout, stderr, exitCode: 0 });
-          return;
-        }
-        const reason =
-          failure ?? (code !== null ? `exit code ${code}` : `terminated by signal ${signal}`);
-        reject(
-          new CommandExecutionError(
-            `Command '${command}' failed (${reason})${stderr.trim() ? `: ${stderr.trim()}` : ''}`,
-            code,
-            signal,
-            stdout,
-            stderr
-          )
-        );
-      });
-    });
   }
 }

@@ -20,6 +20,7 @@ import {
   buildChildEnv,
   stopChild,
   track,
+  type ApprovalOptions,
   type ApprovalRequest,
   type Approver,
 } from './services/command-service.js';
@@ -120,6 +121,8 @@ export interface HelperOutcome {
   timedOut: boolean;
   /** Set when the helper could not start or misbehaved (for example, too much output). */
   error?: string;
+  /** Set when the call was cancelled: the helper was killed, or never started. */
+  aborted?: true;
 }
 
 /** osascript with the constant script; the message and timeout are data after `--`. */
@@ -163,7 +166,7 @@ export function windowsDialogInvocation(
  * error, and printed exactly the approval token. Everything else is a denial.
  */
 export function isHelperApproval(platform: string, outcome: HelperOutcome): boolean {
-  if (outcome.error !== undefined || outcome.timedOut) return false;
+  if (outcome.error !== undefined || outcome.timedOut || outcome.aborted) return false;
   if (outcome.code !== 0 || outcome.signal !== null) return false;
   const expected =
     platform === 'darwin' ? MAC_APPROVED : platform === 'win32' ? WINDOWS_APPROVED : null;
@@ -186,7 +189,9 @@ const defaultDeps: HelperDeps = {
 /**
  * Run a helper and collect how it ended. Never rejects: a failure to start is an outcome
  * with `error` set. The helper is registered with the same child tracking as commands, so
- * every server shutdown path kills it, and it is killed after `killAfterMs`.
+ * every server shutdown path kills it, and it is killed after `killAfterMs`, or as soon
+ * as `signal` aborts (an outcome with `aborted` set). An already-aborted signal never
+ * starts it.
  *
  * No shell; stdin closed; on POSIX it leads its own process group. windowsHide is false
  * on purpose: Windows applies a hidden-window start flag to the first window a process
@@ -195,9 +200,14 @@ const defaultDeps: HelperDeps = {
 export function runHelper(
   invocation: HelperInvocation,
   killAfterMs: number,
-  deps: HelperDeps = defaultDeps
+  deps: HelperDeps = defaultDeps,
+  signal?: AbortSignal
 ): Promise<HelperOutcome> {
   return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve({ code: null, signal: null, stdout: '', stderr: '', timedOut: false, aborted: true });
+      return;
+    }
     const isWindows = invocation.platform === 'win32';
     let child: ChildProcess;
     try {
@@ -226,6 +236,7 @@ export function runHelper(
     let outBytes = 0;
     let errBytes = 0;
     let timedOut = false;
+    let aborted = false;
     let failure: string | undefined;
     let done = false;
 
@@ -240,19 +251,26 @@ export function runHelper(
       timedOut = true;
       stop();
     }, killAfterMs);
+    const onAbort = () => {
+      aborted = true;
+      stop();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
 
-    const finish = (code: number | null, signal: string | null) => {
+    const finish = (code: number | null, exitSignal: string | null) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
       const outcome: HelperOutcome = {
         code,
-        signal,
+        signal: exitSignal,
         stdout: Buffer.concat(out).toString('utf8'),
         stderr: Buffer.concat(err).toString('utf8'),
         timedOut,
       };
       if (failure !== undefined) outcome.error = failure;
+      if (aborted) outcome.aborted = true;
       resolve(outcome);
     };
 
@@ -302,8 +320,15 @@ export interface NativeApproverOptions {
   env?: Record<string, string | undefined>;
   /** How long the human has to answer (default: APPROVAL_TIMEOUT_MS). */
   timeoutMs?: number;
-  /** Runs the helper (default: runHelper). Injected by tests so no dialog ever appears. */
-  run?: (invocation: HelperInvocation, killAfterMs: number) => Promise<HelperOutcome>;
+  /**
+   * Runs the helper (default: runHelper), killing it when `options.signal` aborts.
+   * Injected by tests so no dialog ever appears.
+   */
+  run?: (
+    invocation: HelperInvocation,
+    killAfterMs: number,
+    options: { signal?: AbortSignal }
+  ) => Promise<HelperOutcome>;
   /** Checks the helper and returns the path to start (default: root-ownership checks). */
   verifyHelper?: (invocation: HelperInvocation) => string;
   log?: (message: string) => void;
@@ -316,6 +341,10 @@ export interface NativeApproverOptions {
  * Resolves true only on an explicit Approve. Dialogs are shown one at a time; each
  * request's timeout starts when its dialog is shown. An oversized message or a helper
  * that fails its trust check rejects, which refuses the command with that reason.
+ *
+ * When the request's signal aborts (the client cancelled or timed out the call), the
+ * answer is deny at once: a dialog on screen is killed, and one still queued is dropped
+ * without ever being shown.
  */
 export function createNativeApprover(options: NativeApproverOptions = {}): Approver | null {
   const platform = options.platform ?? process.platform;
@@ -324,11 +353,19 @@ export function createNativeApprover(options: NativeApproverOptions = {}): Appro
   if (nativeApprovalDisabled(env)) return null;
 
   const timeoutMs = options.timeoutMs ?? APPROVAL_TIMEOUT_MS;
-  const run = options.run ?? ((invocation, killAfterMs) => runHelper(invocation, killAfterMs));
+  const run =
+    options.run ??
+    ((invocation, killAfterMs, { signal }) =>
+      runHelper(invocation, killAfterMs, defaultDeps, signal));
   const verifyHelper = options.verifyHelper ?? defaultVerifyHelper;
   const log = options.log ?? (() => {});
 
-  const ask = async (message: string): Promise<boolean> => {
+  const ask = async (message: string, signal?: AbortSignal): Promise<boolean> => {
+    // Checked when this request's turn comes: a cancelled request is never shown.
+    if (signal?.aborted) {
+      log('native dialog: denied (call cancelled before the dialog was shown)');
+      return false;
+    }
     const invocation =
       platform === 'darwin'
         ? macDialogInvocation(message, timeoutMs, env)
@@ -338,15 +375,17 @@ export function createNativeApprover(options: NativeApproverOptions = {}): Appro
 
     let outcome: HelperOutcome;
     try {
-      outcome = await run(invocation, killAfterMs);
+      outcome = await run(invocation, killAfterMs, { signal });
     } catch (error) {
       log(`native dialog: denied (helper failed: ${error instanceof Error ? error.message : error})`);
       return false;
     }
     if (isHelperApproval(platform, outcome)) return true;
-    const detail = outcome.timedOut
-      ? 'timed out'
-      : (outcome.error ??
+    const detail = outcome.aborted
+      ? 'call cancelled, dialog closed'
+      : outcome.timedOut
+        ? 'timed out'
+        : (outcome.error ??
         `exit ${outcome.code ?? outcome.signal}, stdout ${JSON.stringify(outcome.stdout.trim().slice(0, 80))}, ` +
           `stderr ${JSON.stringify(outcome.stderr.trim().slice(0, 160))}`);
     log(`native dialog: denied (${detail})`);
@@ -354,12 +393,30 @@ export function createNativeApprover(options: NativeApproverOptions = {}): Appro
   };
 
   let queue: Promise<unknown> = Promise.resolve();
-  return async (request: ApprovalRequest): Promise<boolean> => {
+  return async (request: ApprovalRequest, approval: ApprovalOptions = {}): Promise<boolean> => {
+    const { signal } = approval;
     // Checked before queueing: an oversized request is refused without showing anything.
     const message = formatApprovalMessage(request);
     assertDialogFits(message);
-    const turn = queue.then(() => ask(message));
+    const turn = queue.then(() => ask(message, signal));
     queue = turn.catch(() => undefined);
-    return turn;
+    if (!signal) return turn;
+    if (signal.aborted) return false;
+    // Answer deny as soon as the call is cancelled, even while an earlier dialog still
+    // holds the queue; an Approve that lands after the abort never counts.
+    return new Promise<boolean>((resolve, reject) => {
+      const onAbort = () => resolve(false);
+      signal.addEventListener('abort', onAbort, { once: true });
+      turn.then(
+        (approved) => {
+          signal.removeEventListener('abort', onAbort);
+          resolve(approved && !signal.aborted);
+        },
+        (error: unknown) => {
+          signal.removeEventListener('abort', onAbort);
+          reject(error);
+        }
+      );
+    });
   };
 }

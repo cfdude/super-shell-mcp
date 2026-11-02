@@ -42,6 +42,7 @@ export default [
       sourceType: 'module',
       globals: {
         console: 'readonly',
+        AbortSignal: 'readonly',
         process: 'readonly',
         Buffer: 'readonly',
         __dirname: 'readonly',

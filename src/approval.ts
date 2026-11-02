@@ -1,6 +1,7 @@
 import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import {
   ApprovalUnavailableError,
+  type ApprovalOptions,
   type ApprovalRequest,
   type Approver,
 } from './services/command-service.js';
@@ -98,12 +99,13 @@ export function isFormElicitationCapable(
  * Only the `elicitation` capability counts, and only in form mode: it is the one
  * capability meaning a human is asked to answer this server. `sampling` would route the
  * decision to a model and is never treated as approval. The capability is checked on
- * every request, after the client has connected.
+ * every request, after the client has connected. The request's signal is passed to the
+ * SDK, which on abort sends the client notifications/cancelled and rejects.
  */
 export function createElicitationApprover(
   server: Pick<Server, 'getClientCapabilities' | 'elicitInput'>
 ): Approver {
-  return async (request: ApprovalRequest): Promise<boolean> => {
+  return async (request: ApprovalRequest, approval: ApprovalOptions = {}): Promise<boolean> => {
     if (!isFormElicitationCapable(server.getClientCapabilities())) {
       throw new ApprovalUnavailableError(
         `Command '${request.command}' requires approval, and this MCP client did not declare ` +
@@ -130,7 +132,7 @@ export function createElicitationApprover(
           required: ['approve'],
         },
       },
-      { timeout: APPROVAL_TIMEOUT_MS }
+      { timeout: APPROVAL_TIMEOUT_MS, signal: approval.signal }
     );
 
     return result.action === 'accept' && result.content?.approve === true;
@@ -150,17 +152,23 @@ export interface ApprovalChainOptions {
  * form-capable; otherwise the native OS dialog when one exists; otherwise refuse with
  * ApprovalUnavailableError. The channel is chosen before anyone is asked. Once a channel
  * is asked, its answer stands: a declined, failed or timed-out elicitation never falls
- * through to the dialog, and a failed dialog never falls through to anything.
+ * through to the dialog, and a failed dialog never falls through to anything. The
+ * request's signal goes to whichever channel is asked, so a cancelled call withdraws it.
  */
 export function createApprovalChain(options: ApprovalChainOptions): Approver {
   const elicit = createElicitationApprover(options.server);
   const native = options.native ?? null;
   const log = options.log ?? (() => {});
 
-  const ask = async (channel: string, approver: Approver, request: ApprovalRequest) => {
+  const ask = async (
+    channel: string,
+    approver: Approver,
+    request: ApprovalRequest,
+    approval: ApprovalOptions
+  ) => {
     let approved: boolean;
     try {
-      approved = (await approver(request)) === true;
+      approved = (await approver(request, approval)) === true;
     } catch (error) {
       log(
         `[approval] '${request.command}' via ${channel}: error, refused ` +
@@ -172,12 +180,12 @@ export function createApprovalChain(options: ApprovalChainOptions): Approver {
     return approved;
   };
 
-  return async (request: ApprovalRequest): Promise<boolean> => {
+  return async (request: ApprovalRequest, approval: ApprovalOptions = {}): Promise<boolean> => {
     if (isFormElicitationCapable(options.server.getClientCapabilities())) {
-      return ask('MCP elicitation', elicit, request);
+      return ask('MCP elicitation', elicit, request, approval);
     }
     if (native) {
-      return ask('native dialog', native, request);
+      return ask('native dialog', native, request, approval);
     }
     log(`[approval] '${request.command}': no approval channel, refused`);
     throw new ApprovalUnavailableError(

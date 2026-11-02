@@ -167,3 +167,49 @@ describe('approval chain: form elicitation, else native dialog, else refuse', ()
     expect(server.asked).toHaveLength(1);
   });
 });
+
+describe('approval chain: cancellation', () => {
+  const AbortController = globalThis.AbortController;
+
+  test('form elicitation is sent with the call\'s signal and the approval timeout', async () => {
+    const options = [];
+    const server = {
+      getClientCapabilities: () => ({ elicitation: { form: {} } }),
+      elicitInput: async (_params, opts) => {
+        options.push(opts);
+        return { action: 'accept', content: { approve: true } };
+      },
+    };
+    const controller = new AbortController();
+    await expect(createElicitationApprover(server)(request, { signal: controller.signal })).resolves.toBe(true);
+    expect(options[0].signal).toBe(controller.signal);
+    expect(options[0].timeout).toBe(10 * 60 * 1000);
+  });
+
+  test('an aborted elicitation refuses (the SDK rejects the request)', async () => {
+    const server = {
+      getClientCapabilities: () => ({ elicitation: {} }),
+      elicitInput: (_params, { signal }) =>
+        new Promise((_resolve, reject) =>
+          signal.addEventListener('abort', () => reject(new Error('AbortError: cancelled')))
+        ),
+    };
+    const controller = new AbortController();
+    const approve = createApprovalChain({ server, native: null });
+    const pending = approve(request, { signal: controller.signal });
+    controller.abort();
+    await expect(pending).rejects.toThrow(/cancelled/);
+  });
+
+  test('the chain passes the signal to the native dialog', async () => {
+    const seen = [];
+    const native = async (req, opts) => {
+      seen.push(opts);
+      return false;
+    };
+    const controller = new AbortController();
+    const approve = createApprovalChain({ server: fakeServer({}), native });
+    await approve(request, { signal: controller.signal });
+    expect(seen[0].signal).toBe(controller.signal);
+  });
+});
