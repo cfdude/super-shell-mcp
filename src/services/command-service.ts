@@ -70,6 +70,11 @@ export interface CommandServiceOptions {
   /** Largest stdout or stderr, in bytes, before the command is stopped (default: 1 MiB) */
   maxBuffer?: number;
   /**
+   * Most commands in flight at once, counting those awaiting approval (default: 4).
+   * Calls beyond the limit are refused, never queued.
+   */
+  maxConcurrent?: number;
+  /**
    * Approval channel for REQUIRES_APPROVAL commands. Without one, such commands are
    * refused. The MCP server supplies an approver backed by client elicitation.
    */
@@ -186,11 +191,14 @@ export class CommandService {
   private readonly maxBuffer: number;
   private readonly approver?: Approver;
   private readonly trustedDirs: readonly string[];
+  private readonly maxConcurrent: number;
+  private running = 0;
 
   constructor(options: CommandServiceOptions = {}) {
     rejectRemovedOptions(options);
     this.defaultTimeout = options.defaultTimeout ?? 30000;
     this.maxBuffer = options.maxBuffer ?? 1024 * 1024;
+    this.maxConcurrent = options.maxConcurrent ?? 4;
     this.approver = options.approver;
     this.trustedDirs = Object.freeze([...(options.trustedDirs ?? defaultTrustedDirs())]);
 
@@ -291,6 +299,28 @@ export class CommandService {
 
     const resolved = resolveProgram(command, this.trustedDirs);
 
+    if (this.running >= this.maxConcurrent) {
+      throw new Error(
+        `Too many commands running (limit ${this.maxConcurrent}); refusing '${command}'. ` +
+          'Retry once a running command has finished.'
+      );
+    }
+    this.running++;
+    try {
+      return await this.approveAndRun(entry, command, args, resolved, cwd, options);
+    } finally {
+      this.running--;
+    }
+  }
+
+  private async approveAndRun(
+    entry: CommandPolicyEntry,
+    command: string,
+    args: string[],
+    resolved: { program: string; resolvedFrom: string },
+    cwd: string,
+    options: { timeout?: number }
+  ): Promise<CommandResult> {
     if (entry.securityLevel === CommandSecurityLevel.REQUIRES_APPROVAL) {
       await this.requestApproval({
         command,

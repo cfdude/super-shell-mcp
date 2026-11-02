@@ -720,6 +720,32 @@ describe('execution', () => {
   });
 });
 
+describe('bounded concurrency', () => {
+  ptest('at most 4 commands run at once; further calls are refused, not queued', async () => {
+    const d = tmp();
+    const waiting = [];
+    const approver = (req) =>
+      new Promise((resolve) => {
+        waiting.push({ req, resolve });
+      });
+    const svc = new CommandService({ approver });
+    const running = [0, 1, 2, 3].map((i) => svc.executeCommand('mkdir', [join(d, `m${i}`)]));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(waiting).toHaveLength(4);
+
+    const fifth = await outcome(svc.executeCommand('mkdir', [join(d, 'm4')]), 1000);
+    expectRefused(fifth, /Too many commands running \(limit 4\)/);
+    expect(waiting).toHaveLength(4);
+
+    waiting.forEach((w) => w.resolve(false));
+    await Promise.allSettled(running);
+
+    // Slots are released when a command finishes.
+    const after = await svc.executeCommand('echo', ['ok']);
+    expect(after.stdout.trim()).toBe('ok');
+  });
+});
+
 describe('approval prompt', () => {
   test('control and bidirectional characters cannot disguise an argument', () => {
     const msg = formatApprovalMessage({
