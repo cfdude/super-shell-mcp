@@ -29,7 +29,7 @@ import {
   escapeForPrompt,
   formatApprovalMessage,
 } from '../build/approval.js';
-import { checkArguments, defaultCommands } from '../build/policy.js';
+import { assertNoSpecialFileOperands, checkArguments, defaultCommands } from '../build/policy.js';
 import {
   CommandService,
   CommandSecurityLevel,
@@ -735,6 +735,34 @@ describe('execution', () => {
     });
     const r = await outcome(svc.executeCommand('cat', [f], { timeout: 1500 }), 3000);
     expectRefused(r, /special file/);
+  });
+
+  ptest('a lone - is judged like any other name: BSD tools open a file called -', () => {
+    const d = tmp();
+    execFileSync('/usr/bin/mkfifo', [join(d, '-')]);
+    const wc = defaultCommands(PlatformType.MACOS).find((e) => e.command === 'wc');
+    expect(() => assertNoSpecialFileOperands(wc, ['-'], d)).toThrow(/special file/);
+  });
+
+  ptest('dash-led arguments are judged as names too: BSD getopt stops at the first operand', () => {
+    const d = tmp();
+    execFileSync('/usr/bin/mkfifo', [join(d, '-l')]);
+    const wc = defaultCommands(PlatformType.MACOS).find((e) => e.command === 'wc');
+    // `wc f -l` on BSD opens `-l` as a file; the check covers every argument.
+    expect(() => assertNoSpecialFileOperands(wc, ['f', '-l'], d)).toThrow(/special file/);
+  });
+
+  ptest('a stat error other than "no such entry" refuses instead of passing', () => {
+    const d = tmp();
+    const wc = defaultCommands(PlatformType.MACOS).find((e) => e.command === 'wc');
+    // cwd + name past PATH_MAX: stat fails with ENAMETOOLONG, though the child, opening
+    // the short relative name, might not.
+    const deep = `${d}/${'x/'.repeat(600)}`;
+    expect(() => assertNoSpecialFileOperands(wc, ['f'], deep)).toThrow(/could not be checked/);
+    // Absence is still fine.
+    expect(() => assertNoSpecialFileOperands(wc, ['missing', 'missing/x'], d)).not.toThrow();
+    writeFileSync(join(d, 'file'), 'x');
+    expect(() => assertNoSpecialFileOperands(wc, ['file/x'], d)).not.toThrow();
   });
 
   ptest('a path that does not exist still reaches the program', async () => {

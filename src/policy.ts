@@ -379,9 +379,11 @@ export function checkArguments(entry: CommandPolicyEntry, args: readonly string[
 }
 
 /**
- * POSIX only. Refuse any operand that exists and is a character device, block device,
+ * POSIX only. Refuse any argument that exists and is a character device, block device,
  * FIFO or socket, following links. Such a file can block forever, never end, or be a
- * terminal. A path that does not exist is left for the program to report.
+ * terminal. A path that does not exist is left for the program to report; one that
+ * cannot be checked is refused. Callers pass every argument, flags included: BSD getopt
+ * stops at the first operand, so `wc f -l` opens a file named `-l`.
  *
  * The operand is stat'ed exactly as the child will open it: unnormalized, so the kernel
  * resolves `..` after following any link, relative to the child's working directory.
@@ -392,13 +394,19 @@ export function assertNoSpecialFileOperands(
   cwd: string
 ): void {
   if (entry.args?.operandsAreText) return;
+  // A lone `-` is checked too: stdin is closed, and BSD head, tail, wc and ls open a
+  // file literally named `-`.
   for (const operand of operands) {
-    if (operand === '-') continue;
     let st;
     try {
       st = statSync(path.isAbsolute(operand) ? operand : `${cwd}/${operand}`);
-    } catch {
-      continue;
+    } catch (error) {
+      // Only a missing entry is left for the program. Any other failure (ENAMETOOLONG
+      // when cwd plus the name is too long, EACCES, ELOOP...) refuses: the program,
+      // opening the name differently, might still reach a special file.
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') continue;
+      refuse(entry.command, operand, `it could not be checked for special files (${code ?? 'error'})`);
     }
     const kind = st.isCharacterDevice()
       ? 'a character device'
