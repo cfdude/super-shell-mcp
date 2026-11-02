@@ -3,7 +3,12 @@
  * Pure logic over fake servers; nothing here spawns a process.
  */
 import { ApprovalUnavailableError } from '../build/services/command-service.js';
-import { createElicitationApprover, isFormElicitationCapable } from '../build/approval.js';
+import {
+  createApprovalChain,
+  createElicitationApprover,
+  isFormElicitationCapable,
+} from '../build/approval.js';
+import { createNativeApprover } from '../build/native-approval.js';
 
 const request = { command: 'cat', program: '/bin/cat', args: ['a.txt'], cwd: '/tmp' };
 
@@ -49,5 +54,116 @@ describe('form elicitation capability', () => {
       ApprovalUnavailableError
     );
     expect(server.asked).toHaveLength(0);
+  });
+});
+
+describe('approval chain: form elicitation, else native dialog, else refuse', () => {
+  function fakeNative(answer) {
+    const calls = [];
+    const fn = async (req) => {
+      calls.push(req);
+      if (answer instanceof Error) throw answer;
+      return answer;
+    };
+    fn.calls = calls;
+    return fn;
+  }
+
+  test('a form-capable client is asked through elicitation only; no dialog', async () => {
+    const server = fakeServer({ elicitation: { form: {} } });
+    const native = fakeNative(true);
+    const lines = [];
+    const approve = createApprovalChain({ server, native, log: (m) => lines.push(m) });
+    await expect(approve(request)).resolves.toBe(true);
+    expect(server.asked).toHaveLength(1);
+    expect(native.calls).toHaveLength(0);
+    expect(lines.join('\n')).toMatch(/elicitation.*approved/);
+  });
+
+  test.each([
+    ['url-only elicitation', { elicitation: { url: {} } }],
+    ['no elicitation', {}],
+    ['no capabilities', undefined],
+  ])('a client without form elicitation (%s) gets the native dialog', async (_l, caps) => {
+    const server = fakeServer(caps);
+    const native = fakeNative(true);
+    const lines = [];
+    const approve = createApprovalChain({ server, native, log: (m) => lines.push(m) });
+    await expect(approve(request)).resolves.toBe(true);
+    expect(native.calls).toEqual([request]);
+    expect(server.asked).toHaveLength(0);
+    expect(lines.join('\n')).toMatch(/native dialog.*approved/);
+  });
+
+  test('with no native dialog (linux, or opted out), a client without form elicitation is refused', async () => {
+    for (const native of [
+      createNativeApprover({ platform: 'linux', env: {} }),
+      createNativeApprover({ platform: 'darwin', env: { SUPER_SHELL_NATIVE_APPROVAL: 'off' } }),
+      null,
+      undefined,
+    ]) {
+      const server = fakeServer({ elicitation: { url: {} } });
+      const lines = [];
+      const approve = createApprovalChain({ server, native, log: (m) => lines.push(m) });
+      const refusal = approve(request);
+      await expect(refusal).rejects.toThrow(ApprovalUnavailableError);
+      await expect(refusal).rejects.toThrow(/requires approval.*elicitation.*native.*dialog/s);
+      expect(server.asked).toHaveLength(0);
+      expect(lines.join('\n')).toMatch(/refused/);
+    }
+  });
+
+  test('a denied or failed elicitation never falls through to the dialog', async () => {
+    const answers = [
+      async () => ({ action: 'decline' }),
+      async () => ({ action: 'cancel' }),
+      async () => ({ action: 'accept', content: { approve: false } }),
+      async () => {
+        throw new Error('Request timed out');
+      },
+    ];
+    for (const elicitInput of answers) {
+      const native = fakeNative(true);
+      const server = { getClientCapabilities: () => ({ elicitation: {} }), elicitInput };
+      const lines = [];
+      const approve = createApprovalChain({ server, native, log: (m) => lines.push(m) });
+      const result = await approve(request).then(
+        (v) => v,
+        () => false
+      );
+      expect(result).toBe(false);
+      expect(native.calls).toHaveLength(0);
+      expect(lines.join('\n')).not.toMatch(/\bapproved\b/);
+    }
+  });
+
+  test('a native denial or error refuses and is logged as such', async () => {
+    for (const answer of [false, new Error('helper refused')]) {
+      const lines = [];
+      const approve = createApprovalChain({
+        server: fakeServer({}),
+        native: fakeNative(answer),
+        log: (m) => lines.push(m),
+      });
+      const result = await approve(request).then(
+        (v) => v,
+        () => false
+      );
+      expect(result).toBe(false);
+      expect(lines.join('\n')).toMatch(/native dialog.*(denied|error)/);
+      expect(lines.join('\n')).not.toMatch(/\bapproved\b/);
+    }
+  });
+
+  test('capabilities are read on every request, not once', async () => {
+    let caps = {};
+    const server = { ...fakeServer(undefined), getClientCapabilities: () => caps };
+    const native = fakeNative(false);
+    const approve = createApprovalChain({ server, native });
+    await approve(request);
+    caps = { elicitation: { form: {} } };
+    await approve(request);
+    expect(native.calls).toHaveLength(1);
+    expect(server.asked).toHaveLength(1);
   });
 });

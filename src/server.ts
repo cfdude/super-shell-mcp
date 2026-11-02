@@ -14,7 +14,8 @@ import { z } from 'zod';
 import * as os from 'os';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
-import { createElicitationApprover } from './approval.js';
+import { createApprovalChain } from './approval.js';
+import { createNativeApprover } from './native-approval.js';
 import {
   CommandExecutionError,
   CommandService,
@@ -44,7 +45,8 @@ interface SuperShellMcpServerOptions {
  * SuperShellMcpServer - MCP server for executing allowlisted commands across platforms.
  *
  * The command policy is fixed at startup. No tool can change it, and no tool can approve
- * a command: approval is asked of the human through MCP elicitation.
+ * a command: approval is asked of the human through MCP form elicitation or, when the
+ * client cannot ask, a native OS dialog the model has no way to answer.
  */
 class SuperShellMcpServer {
   private readonly server: Server;
@@ -56,9 +58,17 @@ class SuperShellMcpServer {
       { capabilities: { tools: {} } }
     );
 
+    const log = (message: string) => logger.info(message);
+    const native = createNativeApprover({ log });
+    logger.info(
+      native
+        ? `Approval: MCP form elicitation, else a native dialog (${process.platform})`
+        : 'Approval: MCP form elicitation only (no native dialog on this platform, or ' +
+            'SUPER_SHELL_NATIVE_APPROVAL=off)'
+    );
     this.commandService = new CommandService({
       defaultTimeout: options.defaultTimeout,
-      approver: createElicitationApprover(this.server),
+      approver: createApprovalChain({ server: this.server, native, log }),
     });
 
     this.setupRequestHandlers();

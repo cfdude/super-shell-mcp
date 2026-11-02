@@ -86,10 +86,17 @@ function recordingApprover(answer) {
   return fn;
 }
 
+/**
+ * Environment for every real server these tests start. With the native dialog off, a
+ * client without elicitation is refused instead of a real dialog appearing on macOS.
+ */
+const SERVER_ENV = { SUPER_SHELL_NATIVE_APPROVAL: 'off' };
+
 async function connect({ elicit } = {}) {
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [SERVER],
+    env: SERVER_ENV,
     stderr: 'pipe',
   });
   const client = new Client(
@@ -468,6 +475,7 @@ describe('approval requires a human via MCP elicitation, and fails closed', () =
       expect(r.status).toBe('resolved');
       expect(r.value.isError).toBe(true);
       expect(textOf(r.value)).toMatch(/elicitation/);
+      expect(textOf(r.value)).toMatch(/SUPER_SHELL_NATIVE_APPROVAL=off/);
       expect(existsSync(target)).toBe(false);
     } finally {
       await client.close();
@@ -805,7 +813,7 @@ describe('children never outlive the server', () => {
     const transport = new StdioClientTransport({
       command: process.execPath,
       args: [SERVER],
-      env: { PATH: process.env.PATH ?? '', SUPER_SHELL_COMMAND_TIMEOUT: '600000' },
+      env: { ...SERVER_ENV, PATH: process.env.PATH ?? '', SUPER_SHELL_COMMAND_TIMEOUT: '600000' },
       stderr: 'pipe',
     });
     const client = new Client({ name: 'orphan-test', version: '0.0.0' }, { capabilities: {} });

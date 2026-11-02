@@ -136,3 +136,55 @@ export function createElicitationApprover(
     return result.action === 'accept' && result.content?.approve === true;
   };
 }
+
+/** The channels an approval chain tries, and where it logs which one answered. */
+export interface ApprovalChainOptions {
+  server: Pick<Server, 'getClientCapabilities' | 'elicitInput'>;
+  /** Native OS dialog approver, or null/undefined when this platform has none. */
+  native?: Approver | null;
+  log?: (message: string) => void;
+}
+
+/**
+ * The server's approver. Per request, in order: MCP form elicitation when the client is
+ * form-capable; otherwise the native OS dialog when one exists; otherwise refuse with
+ * ApprovalUnavailableError. The channel is chosen before anyone is asked. Once a channel
+ * is asked, its answer stands: a declined, failed or timed-out elicitation never falls
+ * through to the dialog, and a failed dialog never falls through to anything.
+ */
+export function createApprovalChain(options: ApprovalChainOptions): Approver {
+  const elicit = createElicitationApprover(options.server);
+  const native = options.native ?? null;
+  const log = options.log ?? (() => {});
+
+  const ask = async (channel: string, approver: Approver, request: ApprovalRequest) => {
+    let approved: boolean;
+    try {
+      approved = (await approver(request)) === true;
+    } catch (error) {
+      log(
+        `[approval] '${request.command}' via ${channel}: error, refused ` +
+          `(${error instanceof Error ? error.message : String(error)})`
+      );
+      throw error;
+    }
+    log(`[approval] '${request.command}' via ${channel}: ${approved ? 'approved' : 'denied'}`);
+    return approved;
+  };
+
+  return async (request: ApprovalRequest): Promise<boolean> => {
+    if (isFormElicitationCapable(options.server.getClientCapabilities())) {
+      return ask('MCP elicitation', elicit, request);
+    }
+    if (native) {
+      return ask('native dialog', native, request);
+    }
+    log(`[approval] '${request.command}': no approval channel, refused`);
+    throw new ApprovalUnavailableError(
+      `Command '${request.command}' requires approval, and no approval channel is available: ` +
+        "this MCP client did not declare form-mode 'elicitation', and no native approval " +
+        'dialog is available (only on macOS and Windows, and not when ' +
+        'SUPER_SHELL_NATIVE_APPROVAL=off). Refusing.'
+    );
+  };
+}
