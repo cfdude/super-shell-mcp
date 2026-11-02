@@ -1,3 +1,5 @@
+import { statSync } from 'fs';
+import * as path from 'path';
 import { PlatformType, detectPlatform } from './utils/platform-utils.js';
 
 /**
@@ -35,6 +37,11 @@ export interface ArgPolicy {
    * an obsolete `+N...` option syntax (including follow) that has no leading `-`.
    */
   readonly refusePlusOperands?: boolean;
+  /**
+   * Operands are text, never opened as paths (echo). Otherwise every operand that
+   * exists must be a regular file, directory or link to one.
+   */
+  readonly operandsAreText?: boolean;
 }
 
 export interface CommandPolicyEntry {
@@ -79,7 +86,12 @@ function posixCommands(): CommandPolicyEntry[] {
   const A = CommandSecurityLevel.REQUIRES_APPROVAL;
   const F = CommandSecurityLevel.FORBIDDEN;
   return [
-    { command: 'echo', securityLevel: S, description: 'Print text to standard output', args: posix(['-n']) },
+    {
+      command: 'echo',
+      securityLevel: S,
+      description: 'Print text to standard output',
+      args: { ...posix(['-n']), operandsAreText: true },
+    },
     {
       command: 'ls',
       securityLevel: S,
@@ -220,10 +232,10 @@ function checkValue(command: string, flag: string, value: string | undefined, pa
  * Check POSIX arguments the way getopt reads them. GNU tools permute, so a flag after
  * an operand is still a flag: every dash-led argument is checked until `--`.
  */
-function checkPosix(command: string, spec: ArgPolicy, args: readonly string[]): number {
+function checkPosix(command: string, spec: ArgPolicy, args: readonly string[]): string[] {
   const valueFlags = spec.valueFlags ?? {};
   const hasValueFlag = (f: string) => Object.prototype.hasOwnProperty.call(valueFlags, f);
-  let operands = 0;
+  const operands: string[] = [];
   let endOfOptions = false;
 
   for (let i = 0; i < args.length; i++) {
@@ -232,7 +244,7 @@ function checkPosix(command: string, spec: ArgPolicy, args: readonly string[]): 
       if (spec.refusePlusOperands && arg.startsWith('+')) {
         refuse(command, arg, "operands starting with '+' are read as options by this command");
       }
-      operands++;
+      operands.push(arg);
       continue;
     }
     if (arg === '--') {
@@ -271,13 +283,13 @@ function checkPosix(command: string, spec: ArgPolicy, args: readonly string[]): 
  * Windows tools take `/X` or `-X`, case-insensitively, and `/X:value` for values.
  * Every argument, operand or flag, must be free of double quotes and whitespace.
  */
-function checkWindows(command: string, spec: ArgPolicy, args: readonly string[]): number {
+function checkWindows(command: string, spec: ArgPolicy, args: readonly string[]): string[] {
   const prefixes = ['/', '-', ...(spec.extraFlagPrefixes ?? [])];
   const flags = spec.flags.map((f) => f.toUpperCase());
   const valueFlags = Object.entries(spec.valueFlags ?? {}).map(
     ([k, v]) => [k.toUpperCase(), v] as const
   );
-  let operands = 0;
+  const operands: string[] = [];
 
   for (const arg of args) {
     // Windows passes one command line, which each program re-parses with its own rules
@@ -298,7 +310,7 @@ function checkWindows(command: string, spec: ArgPolicy, args: readonly string[])
       if (arg.includes('/')) {
         refuse(command, arg, "on Windows, operands cannot contain '/' (use '\\' in paths)");
       }
-      operands++;
+      operands.push(arg);
       continue;
     }
     if (arg.slice(1).includes('/')) {
@@ -321,26 +333,62 @@ function checkWindows(command: string, spec: ArgPolicy, args: readonly string[])
 /**
  * Refuse unless every argument is permitted by the command's argument policy.
  * A command with no argument policy accepts no arguments.
+ * @returns The operands (non-flag arguments), in order
  */
-export function checkArguments(entry: CommandPolicyEntry, args: readonly string[]): void {
+export function checkArguments(entry: CommandPolicyEntry, args: readonly string[]): string[] {
   for (const arg of args) {
     if (arg.includes('\0')) refuse(entry.command, arg, 'arguments cannot contain NUL');
   }
   const spec = entry.args;
   if (!spec) {
     if (args.length > 0) refuse(entry.command, args[0], 'this command accepts no arguments');
-    return;
+    return [];
   }
   const operands =
     spec.syntax === 'windows'
       ? checkWindows(entry.command, spec, args)
       : checkPosix(entry.command, spec, args);
-  if (spec.maxOperands !== 'unlimited' && operands > spec.maxOperands) {
+  if (spec.maxOperands !== 'unlimited' && operands.length > spec.maxOperands) {
     refuse(
       entry.command,
       args[args.length - 1],
       `at most ${spec.maxOperands} operand${spec.maxOperands === 1 ? '' : 's'} accepted`
     );
+  }
+  return operands;
+}
+
+/**
+ * POSIX only. Refuse any operand that exists and is a character device, block device,
+ * FIFO or socket, following links. Such a file can block forever, never end, or be a
+ * terminal. A path that does not exist is left for the program to report.
+ */
+export function assertNoSpecialFileOperands(
+  entry: CommandPolicyEntry,
+  operands: readonly string[],
+  cwd: string
+): void {
+  if (entry.args?.operandsAreText) return;
+  for (const operand of operands) {
+    if (operand === '-') continue;
+    let st;
+    try {
+      st = statSync(path.resolve(cwd, operand));
+    } catch {
+      continue;
+    }
+    const kind = st.isCharacterDevice()
+      ? 'a character device'
+      : st.isBlockDevice()
+        ? 'a block device'
+        : st.isFIFO()
+          ? 'a FIFO'
+          : st.isSocket()
+            ? 'a socket'
+            : null;
+    if (kind) {
+      refuse(entry.command, operand, `it is a special file (${kind}), not a regular file or directory`);
+    }
   }
 }
 

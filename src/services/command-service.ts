@@ -1,6 +1,7 @@
 import { spawn } from 'child_process';
 import {
   CommandSecurityLevel,
+  assertNoSpecialFileOperands,
   checkArguments,
   defaultCommands,
   describeArgs,
@@ -243,10 +244,13 @@ export class CommandService {
 
     // Arguments are checked before execution AND before approval: a disallowed argument
     // is refused outright, never offered to a human.
-    checkArguments(entry, args);
+    const operands = checkArguments(entry, args);
+    const cwd = process.cwd();
+    if (process.platform !== 'win32') {
+      assertNoSpecialFileOperands(entry, operands, cwd);
+    }
 
     const resolved = resolveProgram(command, this.trustedDirs);
-    const cwd = process.cwd();
 
     if (entry.securityLevel === CommandSecurityLevel.REQUIRES_APPROVAL) {
       await this.requestApproval({

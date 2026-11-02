@@ -13,6 +13,8 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
+  truncateSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -620,13 +622,49 @@ describe('execution', () => {
     expectRefused(await outcome(svc.executeCommand('cat', [big])), /exceeded the 256-byte limit/);
   });
 
-  ptest('a command that never finishes is stopped by the timeout', async () => {
+  ptest('a command that runs too long is stopped by the timeout', async () => {
+    // A large sparse file: instant to create, uses no disk, takes seconds to read.
+    const d = tmp();
+    const sparse = join(d, 'sparse');
+    writeFileSync(sparse, '');
+    truncateSync(sparse, 64 * 1024 ** 3);
+    const svc = new CommandService();
+    const r = await outcome(svc.executeCommand('wc', ['-l', sparse], { timeout: 300 }), 5000);
+    expectRefused(r, /timed out after 300 ms/);
+  });
+
+  ptest('operands that are devices, FIFOs or sockets are refused, even through a link', async () => {
     const d = tmp();
     const fifo = join(d, 'fifo');
     execFileSync('/usr/bin/mkfifo', [fifo]);
-    const svc = new CommandService({ approver: recordingApprover(true) });
-    const r = await outcome(svc.executeCommand('cat', [fifo], { timeout: 300 }), 5000);
-    expectRefused(r, /timed out after 300 ms/);
+    const link = join(d, 'looks-like-a-file.txt');
+    symlinkSync('/dev/zero', link);
+    const approver = recordingApprover(true);
+    const svc = new CommandService({ approver });
+    for (const [cmd, args] of [
+      ['wc', ['/dev/zero']],
+      ['wc', ['-l', '/dev/null']],
+      ['wc', [fifo]],
+      ['cat', ['/dev/zero']],
+      ['cat', [link]],
+      ['grep', ['x', '/dev/zero']],
+      ['ls', ['-l', fifo]],
+    ]) {
+      const r = await outcome(svc.executeCommand(cmd, args, { timeout: 1500 }), 3000);
+      expectRefused(r, /special file/);
+    }
+    expect(approver.calls).toHaveLength(0);
+  });
+
+  ptest('a path that does not exist still reaches the program', async () => {
+    const svc = new CommandService();
+    const r = await outcome(svc.executeCommand('ls', [join(tmp(), 'missing')]));
+    expectRefused(r, /exit code/);
+  });
+
+  ptest('echo operands are text, not paths', async () => {
+    const r = await new CommandService().executeCommand('echo', ['/dev/zero']);
+    expect(r.stdout.trim()).toBe('/dev/zero');
   });
 
   ptest('stdin is closed: a reader with no operand does not hang', async () => {
