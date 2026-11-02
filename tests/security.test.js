@@ -680,10 +680,19 @@ describe('execution', () => {
 
   ptest('.. after a symlink is followed as the program sees it, not collapsed', async () => {
     const d = tmp();
-    symlinkSync('/dev/fd', join(d, 'L'));
+    // Any real directory directly under /dev: /dev/fd on macOS (on Linux it is a
+    // symlink into /proc, so L/.. would land in /proc/self), /dev/pts on Linux.
+    symlinkSync(process.platform === 'darwin' ? '/dev/fd' : '/dev/pts', join(d, 'L'));
     const svc = new CommandService();
     const r = await outcome(svc.executeCommand('wc', [`${d}/L/../zero`], { timeout: 1500 }), 3000);
     expectRefused(r, /special file/);
+    if (process.platform === 'linux') {
+      const p = await outcome(
+        svc.executeCommand('wc', ['/proc/self/root/../dev/zero'], { timeout: 1500 }),
+        3000,
+      );
+      expectRefused(p, /special file/);
+    }
   });
 
   ptest('the special-file check runs again after approval, just before the program starts', async () => {
