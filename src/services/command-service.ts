@@ -76,7 +76,8 @@ export interface CommandServiceOptions {
   maxConcurrent?: number;
   /**
    * Approval channel for REQUIRES_APPROVAL commands. Without one, such commands are
-   * refused. The MCP server supplies an approver backed by client elicitation.
+   * refused. The MCP server supplies an approver backed by client form elicitation, with a
+   * native OS dialog as the fallback on macOS and Windows.
    */
   approver?: Approver;
   /**
@@ -265,8 +266,10 @@ export class CommandService {
       platform: process.platform,
       trustedDirectories: [...this.trustedDirs],
       approval:
-        'requires_approval commands run only after the human approves them through MCP elicitation; ' +
-        'they are refused when the client cannot ask. Arguments not listed are refused. ' +
+        'requires_approval commands run only after the human approves them, through the ' +
+        "client's approval prompt (MCP form elicitation) or, where the client has none (for " +
+        'example Claude Desktop), a native system dialog on macOS and Windows. Without either ' +
+        'they are refused. Arguments not listed are refused. ' +
         'A command with args null accepts no arguments.',
       commands,
     };

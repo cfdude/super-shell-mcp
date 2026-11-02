@@ -122,8 +122,10 @@ class SuperShellMcpServer {
         description:
           'Run an allowlisted program directly, without a shell. Arguments must match the ' +
           "command's argument policy (see get_policy). Commands marked requires_approval run " +
-          'only after the human approves them in the client; they are refused if the client ' +
-          'cannot ask.',
+          "only after the human approves them, through the client's approval prompt or, where " +
+          'the client has none (for example Claude Desktop), a native system dialog on macOS ' +
+          'and Windows. Without either they are refused. You cannot answer the approval ' +
+          'yourself; wait for the human.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -150,8 +152,8 @@ class SuperShellMcpServer {
       {
         name: 'get_policy',
         description:
-          'Report the effective, read-only command policy: each command, its security level and ' +
-          'the arguments it accepts.',
+          'Report the effective, read-only command policy: each command, its security level, ' +
+          'the arguments it accepts, and how requires_approval commands are approved.',
         inputSchema: { type: 'object', properties: {} },
         annotations: {
           readOnlyHint: true,

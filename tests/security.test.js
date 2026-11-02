@@ -482,6 +482,25 @@ describe('approval requires a human via MCP elicitation, and fails closed', () =
     }
   });
 
+  test('the tool description, policy and manifest say how approval is asked', async () => {
+    const { client } = await connect();
+    try {
+      const { tools } = await client.listTools();
+      const exec = tools.find((t) => t.name === 'execute_command');
+      expect(exec.description).toMatch(/approval prompt/);
+      expect(exec.description).toMatch(/native system dialog on macOS and Windows/);
+      const policy = JSON.parse(textOf(await client.callTool({ name: 'get_policy', arguments: {} })));
+      expect(policy.approval).toMatch(/elicitation/);
+      expect(policy.approval).toMatch(/native system dialog on macOS and Windows/);
+    } finally {
+      await client.close();
+    }
+    const manifest = JSON.parse(readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
+    for (const text of [manifest.long_description, manifest.tools[0].description]) {
+      expect(text).toMatch(/native system dialog/);
+    }
+  });
+
   ptest('over MCP: accept runs; decline, cancel and unchecked accept refuse', async () => {
     const d = tmp();
     const cases = [
