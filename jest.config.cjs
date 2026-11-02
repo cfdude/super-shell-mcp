@@ -1,5 +1,5 @@
 // Tests import the real compiled ESM build (`npm run build` first) and need
-// `NODE_OPTIONS=--experimental-vm-modules`; `npm test` sets both.
+// `node --experimental-vm-modules`; `npm test` does both on every OS.
 module.exports = {
   transform: {},
   testEnvironment: 'node',

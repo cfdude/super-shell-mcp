@@ -15,13 +15,13 @@
     "build"
   ],
   "scripts": {
-    "build": "tsc && chmod +x build/index.js",
+    "build": "tsc && node scripts/make-executable.js",
     "prepare": "npm run build",
     "start": "node build/index.js",
     "dev": "ts-node --esm src/index.ts",
     "lint": "eslint .",
-    "test": "npm run build && NODE_OPTIONS=--experimental-vm-modules jest --config=jest.config.cjs",
-    "test:quiet": "npm run build && NODE_OPTIONS=--experimental-vm-modules jest --config=jest.config.cjs --silent"
+    "test": "npm run build && node --experimental-vm-modules node_modules/jest/bin/jest.js --config=jest.config.cjs",
+    "test:quiet": "npm run build && node --experimental-vm-modules node_modules/jest/bin/jest.js --config=jest.config.cjs --silent"
   },
   "keywords": [
     "mcp",
