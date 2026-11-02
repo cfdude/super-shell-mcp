@@ -1,7 +1,5 @@
 import { execFile } from 'child_process';
 import { promisify } from 'util';
-import { randomUUID } from 'crypto';
-import { EventEmitter } from 'events';
 import * as path from 'path';
 import { getPlatformSpecificCommands } from '../utils/command-whitelist-utils.js';
 
@@ -13,7 +11,7 @@ const execFileAsync = promisify(execFile);
 export enum CommandSecurityLevel {
   /** Safe commands that can be executed without approval */
   SAFE = 'safe',
-  /** Commands that require approval before execution */
+  /** Commands that run only after a human approves them through MCP elicitation */
   REQUIRES_APPROVAL = 'requires_approval',
   /** Commands that are explicitly forbidden */
   FORBIDDEN = 'forbidden'
@@ -23,7 +21,7 @@ export enum CommandSecurityLevel {
  * Command whitelist entry
  */
 export interface CommandWhitelistEntry {
-  /** The command path or name */
+  /** The command name */
   command: string;
   /** Security level of the command */
   securityLevel: CommandSecurityLevel;
@@ -31,26 +29,6 @@ export interface CommandWhitelistEntry {
   allowedArgs?: Array<string | RegExp>;
   /** Description of the command for documentation */
   description?: string;
-}
-
-/**
- * Pending command awaiting approval
- */
-export interface PendingCommand {
-  /** Unique ID for the command */
-  id: string;
-  /** The command to execute */
-  command: string;
-  /** Arguments for the command */
-  args: string[];
-  /** When the command was requested */
-  requestedAt: Date;
-  /** Who requested the command */
-  requestedBy?: string;
-  /** Resolve function to call when approved */
-  resolve: (value: { stdout: string; stderr: string }) => void;
-  /** Reject function to call when denied */
-  reject: (reason: Error) => void;
 }
 
 /**
@@ -63,12 +41,40 @@ export interface CommandResult {
   stderr: string;
 }
 
+/** What a human is asked to approve. */
+export interface ApprovalRequest {
+  /** The command name as requested */
+  command: string;
+  /** The program that will be executed */
+  program: string;
+  /** The trusted-directory path the program was found at, when it differs from `program` */
+  resolvedFrom?: string;
+  /** The exact argument vector */
+  args: readonly string[];
+  /** Working directory the program will run in */
+  cwd: string;
+}
+
+/**
+ * Asks a human whether a REQUIRES_APPROVAL command may run. Resolves true only on an
+ * explicit approval; any other outcome, including a thrown error, refuses.
+ */
+export type Approver = (request: ApprovalRequest) => Promise<boolean>;
+
+/** Thrown when no human approval channel exists, so approval cannot be requested. */
+export class ApprovalUnavailableError extends Error {}
+
 /**
  * Command service configuration options
  */
 export interface CommandServiceOptions {
   /** Default timeout for command execution in milliseconds (default: 30000) */
   defaultTimeout?: number;
+  /**
+   * Approval channel for REQUIRES_APPROVAL commands. Without one, such commands are
+   * refused. The MCP server supplies an approver backed by client elicitation.
+   */
+  approver?: Approver;
 }
 
 /**
@@ -87,131 +93,79 @@ function rejectRemovedOptions(options: object): void {
   }
 }
 
-/**
- * Service for securely executing shell commands
- */
-export class CommandService extends EventEmitter {
-  /** Command whitelist */
-  private whitelist: Map<string, CommandWhitelistEntry>;
-  /** Pending commands awaiting approval */
-  private pendingCommands: Map<string, PendingCommand>;
-  /** Default timeout for command execution in milliseconds */
-  private defaultTimeout: number;
-
-  /**
-   * Create a new CommandService
-   * @param options Command service configuration options
-   */
-  constructor(options: CommandServiceOptions = {}) {
-    super();
-    rejectRemovedOptions(options);
-    this.whitelist = new Map();
-    this.pendingCommands = new Map();
-    this.defaultTimeout = options.defaultTimeout ?? 30000;
-
-    // Initialize with platform-specific commands
-    this.initializeDefaultWhitelist();
-  }
-
-  /**
-   * Initialize the default command whitelist based on the current platform
-   */
-  private initializeDefaultWhitelist(): void {
-    // Get platform-specific commands
-    const platformCommands = getPlatformSpecificCommands();
-    
-    // Add all commands to the whitelist
-    platformCommands.forEach(entry => {
-      this.whitelist.set(entry.command, entry);
-    });
-  }
-
-  /**
-   * Add a command to the whitelist
-   * @param entry The command whitelist entry
-   */
-  public addToWhitelist(entry: CommandWhitelistEntry): void {
-    this.whitelist.set(entry.command, entry);
-  }
-
-  /**
-   * Remove a command from the whitelist
-   * @param command The command to remove
-   */
-  public removeFromWhitelist(command: string): void {
-    this.whitelist.delete(command);
-  }
-
-  /**
-   * Update a command's security level
-   * @param command The command to update
-   * @param securityLevel The new security level
-   */
-  public updateSecurityLevel(command: string, securityLevel: CommandSecurityLevel): void {
-    const entry = this.whitelist.get(command);
-    if (entry) {
-      entry.securityLevel = securityLevel;
-      this.whitelist.set(command, entry);
+function deepFreeze<T>(value: T): T {
+  if (value && typeof value === 'object' && !(value instanceof RegExp)) {
+    for (const key of Object.keys(value)) {
+      deepFreeze((value as Record<string, unknown>)[key]);
     }
+    Object.freeze(value);
+  }
+  return value;
+}
+
+/**
+ * Service for executing whitelisted commands.
+ *
+ * The policy is built once, from the built-in defaults, and frozen. Nothing reachable
+ * from a request can change it.
+ */
+export class CommandService {
+  private readonly policy: Readonly<Record<string, Readonly<CommandWhitelistEntry>>>;
+  private readonly defaultTimeout: number;
+  private readonly approver?: Approver;
+
+  constructor(options: CommandServiceOptions = {}) {
+    rejectRemovedOptions(options);
+    this.defaultTimeout = options.defaultTimeout ?? 30000;
+    this.approver = options.approver;
+
+    const policy: Record<string, CommandWhitelistEntry> = Object.create(null);
+    for (const entry of getPlatformSpecificCommands()) {
+      policy[entry.command] = { ...entry };
+    }
+    this.policy = deepFreeze(policy);
   }
 
   /**
-   * Get all whitelisted commands
-   * @returns Array of command whitelist entries
+   * The effective policy, as a detached copy. Mutating the result changes nothing.
    */
-  public getWhitelist(): CommandWhitelistEntry[] {
-    return Array.from(this.whitelist.values());
+  public getPolicy(): { commands: Record<string, CommandWhitelistEntry> } {
+    const commands: Record<string, CommandWhitelistEntry> = {};
+    for (const [name, entry] of Object.entries(this.policy)) {
+      commands[name] = {
+        ...entry,
+        allowedArgs: entry.allowedArgs ? [...entry.allowedArgs] : undefined,
+      };
+    }
+    return { commands };
   }
 
-  /**
-   * Get all pending commands awaiting approval
-   * @returns Array of pending commands
-   */
-  public getPendingCommands(): PendingCommand[] {
-    return Array.from(this.pendingCommands.values());
+  private lookup(name: string): Readonly<CommandWhitelistEntry> | undefined {
+    return Object.prototype.hasOwnProperty.call(this.policy, name) ? this.policy[name] : undefined;
   }
 
   /**
    * Validate if a command and its arguments are allowed
-   * @param command The command to validate
-   * @param args The command arguments
    * @returns The security level of the command or null if not whitelisted
    */
   private validateCommand(command: string, args: string[]): CommandSecurityLevel | null {
-    // Extract the base command (without path) using path.basename
     const baseCommand = path.basename(command);
-    
-    // Check if the command is in the whitelist
-    const entry = this.whitelist.get(baseCommand);
+    const entry = this.lookup(baseCommand);
     if (!entry) {
       return null;
     }
 
-    // If the command is forbidden, return immediately
     if (entry.securityLevel === CommandSecurityLevel.FORBIDDEN) {
       return CommandSecurityLevel.FORBIDDEN;
     }
 
-    // If there are allowed arguments defined, validate them
     if (entry.allowedArgs && entry.allowedArgs.length > 0) {
-      // Check if all arguments are allowed
       const allArgsValid = args.every((arg, index) => {
-        // If we have more args than allowed patterns, reject
-        if (index >= (entry.allowedArgs?.length || 0)) {
-          return false;
-        }
-
         const pattern = entry.allowedArgs?.[index];
         if (!pattern) {
           return false;
         }
-
-        // Check if the argument matches the pattern
-        if (typeof pattern === 'string') {
-          return arg === pattern;
-        } else {
-          return pattern.test(arg);
-        }
+        return typeof pattern === 'string' ? arg === pattern : pattern.test(arg);
       });
 
       if (!allArgsValid) {
@@ -223,7 +177,30 @@ export class CommandService extends EventEmitter {
   }
 
   /**
-   * Execute a shell command
+   * Ask the approval channel. Anything but an explicit `true` refuses.
+   */
+  private async requestApproval(request: ApprovalRequest): Promise<void> {
+    if (!this.approver) {
+      throw new ApprovalUnavailableError(
+        `Command '${request.command}' requires approval, but no approval channel is available ` +
+          "(the MCP client did not declare the 'elicitation' capability). Refusing."
+      );
+    }
+    let approved = false;
+    try {
+      approved = (await this.approver(request)) === true;
+    } catch (error) {
+      if (error instanceof ApprovalUnavailableError) throw error;
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new Error(`Command '${request.command}' was not approved (${reason}). Refusing.`);
+    }
+    if (!approved) {
+      throw new Error(`Command '${request.command}' was not approved: denied by the user.`);
+    }
+  }
+
+  /**
+   * Execute a command
    * @param command The command to execute
    * @param args Command arguments
    * @param options Additional options
@@ -232,33 +209,25 @@ export class CommandService extends EventEmitter {
   public async executeCommand(
     command: string,
     args: string[] = [],
-    options: {
-      timeout?: number;
-      requestedBy?: string;
-    } = {}
+    options: { timeout?: number } = {}
   ): Promise<CommandResult> {
     const securityLevel = this.validateCommand(command, args);
 
-    // If command is not whitelisted, reject
     if (securityLevel === null) {
-      throw new Error(`Command not whitelisted: ${command}`);
+      throw new Error(`Command '${command}' is not in the command policy.`);
     }
 
-    // If command is forbidden, reject
     if (securityLevel === CommandSecurityLevel.FORBIDDEN) {
-      throw new Error(`Command is forbidden: ${command}`);
+      throw new Error(`Command '${command}' is forbidden by policy.`);
     }
 
-    // If command requires approval, add to pending queue
     if (securityLevel === CommandSecurityLevel.REQUIRES_APPROVAL) {
-      return this.queueCommandForApproval(command, args, options.requestedBy);
+      await this.requestApproval({ command, program: command, args: [...args], cwd: process.cwd() });
     }
 
-    // For safe commands, execute immediately
     try {
       const timeout = options.timeout || this.defaultTimeout;
       const { stdout, stderr } = await execFileAsync(command, args, { timeout });
-
       return { stdout, stderr };
     } catch (error) {
       if (error instanceof Error) {
@@ -266,159 +235,5 @@ export class CommandService extends EventEmitter {
       }
       throw error;
     }
-  }
-
-  /**
-   * Queue a command for approval
-   * @param command The command to queue
-   * @param args Command arguments
-   * @param requestedBy Who requested the command
-   * @returns Promise resolving when command is approved and executed
-   */
-  private queueCommandForApproval(
-    command: string,
-    args: string[] = [],
-    requestedBy?: string
-  ): Promise<CommandResult> {
-    return new Promise((resolve, reject) => {
-      const id = randomUUID();
-      const pendingCommand: PendingCommand = {
-        id,
-        command,
-        args,
-        requestedAt: new Date(),
-        requestedBy,
-        resolve: (result: CommandResult) => resolve(result),
-        reject: (error: Error) => reject(error)
-      };
-
-      this.pendingCommands.set(id, pendingCommand);
-      
-      // Emit event for pending command
-      this.emit('command:pending', pendingCommand);
-      
-      // Set a timeout to check if the command is still pending after a while
-      // This helps detect if the UI approval didn't properly trigger the approveCommand method
-      setTimeout(() => {
-        // If the command is still pending after the timeout
-        if (this.pendingCommands.has(id)) {
-          // Emit a warning event that can be handled by the client
-          this.emit('command:approval_timeout', {
-            commandId: id,
-            message: 'Command approval timed out. If you approved this command in the UI, please use get_pending_commands and approve_command to complete the process.'
-          });
-        }
-      }, 5000); // 5 second timeout to detect UI approval issues
-    });
-  }
-
-  /**
-   * Queue a command for approval without waiting for the Promise to resolve
-   * @param command The command to queue
-   * @param args Command arguments
-   * @param requestedBy Who requested the command
-   * @returns The ID of the queued command
-   */
-  public queueCommandForApprovalNonBlocking(
-    command: string,
-    args: string[] = [],
-    requestedBy?: string
-  ): string {
-    const id = randomUUID();
-    const pendingCommand: PendingCommand = {
-      id,
-      command,
-      args,
-      requestedAt: new Date(),
-      requestedBy,
-      resolve: () => {}, // No-op resolve function
-      reject: () => {}   // No-op reject function
-    };
-
-    this.pendingCommands.set(id, pendingCommand);
-    
-    // Emit event for pending command
-    this.emit('command:pending', pendingCommand);
-    
-    // Set a timeout to check if the command is still pending after a while
-    setTimeout(() => {
-      // If the command is still pending after the timeout
-      if (this.pendingCommands.has(id)) {
-        // Emit a warning event that can be handled by the client
-        this.emit('command:approval_timeout', {
-          commandId: id,
-          message: 'Command approval timed out. If you approved this command in the UI, please use get_pending_commands and approve_command to complete the process.'
-        });
-      }
-    }, 5000); // 5 second timeout to detect UI approval issues
-    
-    return id;
-  }
-
-  /**
-   * Approve a pending command
-   * @param commandId ID of the command to approve
-   * @returns Promise resolving to command output
-   */
-  public async approveCommand(commandId: string): Promise<CommandResult> {
-    const pendingCommand = this.pendingCommands.get(commandId);
-    if (!pendingCommand) {
-      throw new Error(`No pending command with ID: ${commandId}`);
-    }
-
-    try {
-      const { stdout, stderr } = await execFileAsync(
-        pendingCommand.command,
-        pendingCommand.args
-      );
-
-      // Remove from pending queue
-      this.pendingCommands.delete(commandId);
-      
-      // Emit event for approved command
-      this.emit('command:approved', { commandId, stdout, stderr });
-      
-      // Resolve the original promise
-      pendingCommand.resolve({ stdout, stderr });
-      
-      return { stdout, stderr };
-    } catch (error) {
-      // Remove from pending queue
-      this.pendingCommands.delete(commandId);
-      
-      // Emit event for failed command
-      this.emit('command:failed', { commandId, error });
-      
-      if (error instanceof Error) {
-        // Reject the original promise
-        pendingCommand.reject(error);
-        throw error;
-      }
-      
-      const genericError = new Error('Command execution failed');
-      pendingCommand.reject(genericError);
-      throw genericError;
-    }
-  }
-
-  /**
-   * Deny a pending command
-   * @param commandId ID of the command to deny
-   * @param reason Reason for denial
-   */
-  public denyCommand(commandId: string, reason: string = 'Command denied'): void {
-    const pendingCommand = this.pendingCommands.get(commandId);
-    if (!pendingCommand) {
-      throw new Error(`No pending command with ID: ${commandId}`);
-    }
-
-    // Remove from pending queue
-    this.pendingCommands.delete(commandId);
-    
-    // Emit event for denied command
-    this.emit('command:denied', { commandId, reason });
-    
-    // Reject the original promise
-    pendingCommand.reject(new Error(reason));
   }
 }
