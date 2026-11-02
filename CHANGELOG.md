@@ -11,7 +11,7 @@ This is a breaking security release. Upgrade from any 2.x version.
 
 ### Security
 - **GHSA-9rq7-22jx-rx4w (high) and GHSA-wfc9-5qhq-qp6m.** A SAFE command with no argument list accepted any arguments, so `find` could run arbitrary programs without approval, `rm` included, even though `rm` is forbidden. Any argument mismatch fell back to approval instead of refusing. Commands were matched by basename, so a path to any binary named like a SAFE command ran as SAFE. Fixed by per-command argument allowlists that refuse anything not allowed, removing `find` from the defaults, and resolving bare names only in trusted system directories. Reported by bebold6133 and Rickz1.
-- **CWE-862 (missing authorization).** The model could promote a FORBIDDEN command to SAFE (`add_to_whitelist`, `update_security_level`), remove entries, and approve its own queued requests (`approve_command`). These tools are removed, and the policy is now immutable. Approval now happens through MCP elicitation, which asks the human.
+- **CWE-862 (missing authorization).** The model could promote a FORBIDDEN command to SAFE (`add_to_whitelist`, `update_security_level`), remove entries, and approve its own queued requests (`approve_command`). These tools are removed, and the policy is now immutable. Approval now asks the human directly: through MCP form elicitation, or on macOS and Windows, when the client has none (Claude Desktop), through a system dialog the server shows itself.
 - **CWE-78 (OS command injection).** The opt-in shell mode passed arguments to a shell for interpretation. Shell execution is removed entirely.
 - Program resolution is hardened and re-checked after approval. Children get a constructed environment, closed stdin, a timeout and an output limit.
 - Further hardening of arguments and execution:
@@ -24,7 +24,7 @@ This is a breaking security release. Upgrade from any 2.x version.
 
 ### Breaking changes
 - Removed MCP tools: `get_whitelist`, `add_to_whitelist`, `update_security_level`, `remove_from_whitelist`, `get_pending_commands`, `approve_command`, `deny_command`.
-- `requires_approval` commands run only when the MCP client supports `elicitation` and the human approves. Otherwise they are refused instead of queued.
+- `requires_approval` commands run only when a human approves them, through MCP form elicitation or, on macOS and Windows, a system dialog. Otherwise they are refused instead of queued. `SUPER_SHELL_NATIVE_APPROVAL=off` turns the dialog off.
 - Removed shell mode. The server now **refuses to start** if `SUPER_SHELL_USE_SHELL`, `SUPER_SHELL_ENABLE_SHELL`, `CUSTOM_SHELL` or `SUPER_SHELL_SHELL_PATH` is set. The `CommandService` options `shell` and `useShell` now throw.
 - `command` must be a bare name (`ls`, not `/bin/ls`).
 - Every command has an argument allowlist. A command without one accepts no arguments, and any disallowed argument is refused.

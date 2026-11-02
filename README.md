@@ -17,7 +17,7 @@ An MCP (Model Context Protocol) server for running a fixed set of commands acros
 - Programs are resolved only from fixed system directories, never from `PATH` or a path in the request
 - Three security levels:
   - **Safe**: runs without approval, if every argument is allowed
-  - **Requires Approval**: runs only after a human approves it through MCP elicitation
+  - **Requires Approval**: runs only after a human approves it, in the client's approval prompt or, where the client has none (Claude Desktop, for one), in a system dialog the server shows on macOS and Windows
   - **Forbidden**: always refused
 - An immutable policy: no tool can change it, and the model cannot approve its own requests
 - A read-only `get_policy` tool so clients can see exactly what is allowed
@@ -250,12 +250,14 @@ The program then runs with no shell, a minimal constructed environment (`PATH` s
 
 ### Approval
 
-A `requires_approval` command runs only when **both** of these hold:
+A `requires_approval` command runs only after a human approves it. The server asks in one of two ways, and never both:
 
-- the connected MCP client declared the **`elicitation`** capability, and
-- the human ticks "Run this command" and accepts in the client's prompt. The prompt shows the exact program path, the working directory, and each argument on its own numbered line with its length. Non-printable characters and characters that Markdown or HTML would interpret are shown as `\uXXXX` escapes. A prompt over 8000 characters is refused rather than truncated.
+1. **The client's own prompt**, if the client declared form-mode MCP **`elicitation`** (Claude Code does). Tick "Run this command" and accept.
+2. **Otherwise, a system dialog** on macOS and Windows. Claude Desktop doesn't declare elicitation for local servers, so this is how approval works there. The server shows the dialog itself, so nothing the model can call can answer it. Click **Approve** to run the command. **Deny**, Escape, closing the dialog, or 10 minutes with no answer all refuse.
 
-If the client has no elicitation support, or the human declines, cancels, accepts without ticking the box, or doesn't answer within 10 minutes, the command is refused and nothing runs. The model has no tool for approving anything, and `sampling` is never treated as approval. If your client doesn't support elicitation, approval-gated commands are unavailable but safe commands still work.
+On Linux with a client that has no elicitation, or with `SUPER_SHELL_NATIVE_APPROVAL=off` set, approval-gated commands are refused; safe commands still work.
+
+Either way, the prompt shows the exact program path, the working directory, and each argument on its own numbered line with its length. Non-printable characters and characters that Markdown or HTML would interpret are shown as `\uXXXX` escapes. A prompt over 8000 characters is refused rather than truncated, and the system dialog, which can't scroll, refuses anything over 1500 characters or 30 lines. A decline, cancel, error or timeout refuses and nothing runs. The model has no tool for approving anything, and `sampling` is never treated as approval.
 
 ## Default Commands
 
@@ -309,7 +311,7 @@ Windows passes a program one command line, which the program re-parses itself, s
 
 - **Removed tools:** `get_whitelist` (use `get_policy`), `add_to_whitelist`, `update_security_level`, `remove_from_whitelist`, `get_pending_commands`, `approve_command`, `deny_command`.
 - **Removed shell mode:** `SUPER_SHELL_USE_SHELL`, `SUPER_SHELL_ENABLE_SHELL`, `CUSTOM_SHELL` and `SUPER_SHELL_SHELL_PATH` now stop the server at startup. Delete them from your client configuration.
-- **Approval now uses MCP elicitation.** Commands that used to be queued are now asked about in your client, or refused if it can't ask.
+- **Approval now asks a human directly.** Commands that used to be queued are now asked about in your client's prompt or, on macOS and Windows when the client can't ask, in a system dialog. Otherwise they are refused.
 - **Stricter defaults:** `find`, `cd` and the Windows cmd builtins are gone. `cat`, `head`, `tail`, `grep` and `findstr` now need approval. Every command has an argument allowlist.
 - **Commands must be bare names.** `/bin/ls` is refused; use `ls`.
 
@@ -420,9 +422,9 @@ These practices ensure the MCP server can be started automatically by the MCP cl
    - **Issue**: Commands taking too long and timing out
    - **Solution**: Set `SUPER_SHELL_COMMAND_TIMEOUT` (milliseconds)
 
-3. **"requires approval ... did not declare the 'elicitation' capability"**
-   - **Issue**: Your MCP client can't ask you to approve a command
-   - **Solution**: Use a client that supports MCP elicitation for approval-gated commands. Safe commands still work.
+3. **"requires approval, and no approval channel is available"**
+   - **Issue**: Your MCP client can't ask you, and no system dialog is available (Linux, a headless session, or `SUPER_SHELL_NATIVE_APPROVAL=off`)
+   - **Solution**: Use a client that supports MCP form elicitation, or run the server on macOS or Windows in a desktop session. Safe commands still work.
 
 4. **"Argument ... is not permitted"**
    - **Issue**: A flag or operand isn't on that command's allowlist
