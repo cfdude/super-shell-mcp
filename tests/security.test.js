@@ -480,7 +480,7 @@ describe('approval requires a human via MCP elicitation, and fails closed', () =
       expect(r.status).toBe('resolved');
       expect(r.value.isError).toBe(true);
       expect(textOf(r.value)).toMatch(/elicitation/);
-      expect(textOf(r.value)).toMatch(/SUPER_SHELL_NATIVE_APPROVAL=off/);
+      expect(textOf(r.value)).toMatch(/SUPER_SHELL_NATIVE_APPROVAL is off, 0, false or no/);
       expect(existsSync(target)).toBe(false);
     } finally {
       await client.close();

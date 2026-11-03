@@ -195,7 +195,7 @@ export function createApprovalChain(options: ApprovalChainOptions): Approver {
       `Command '${request.command}' requires approval, and no approval channel is available: ` +
         "this MCP client did not declare form-mode 'elicitation', and no native approval " +
         'dialog is available (only on macOS and Windows, and not when ' +
-        'SUPER_SHELL_NATIVE_APPROVAL=off). Refusing.'
+        'SUPER_SHELL_NATIVE_APPROVAL is off, 0, false or no). Refusing.'
     );
   };
 }

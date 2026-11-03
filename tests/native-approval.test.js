@@ -168,10 +168,41 @@ describe('dialog size cap', () => {
 });
 
 describe('opt-out and platform support', () => {
-  test('only SUPER_SHELL_NATIVE_APPROVAL=off disables the dialog', () => {
-    expect(nativeApprovalDisabled({ SUPER_SHELL_NATIVE_APPROVAL: 'off' })).toBe(true);
-    for (const value of [undefined, '', 'on', '1', 'true', 'OFF ', 'yes']) {
+  test.each(['off', '0', 'false', 'no', 'OFF', 'Off', ' off ', 'FALSE', 'No', '\tno\n'])(
+    'SUPER_SHELL_NATIVE_APPROVAL=%j turns the dialog off',
+    (value) => {
+      expect(nativeApprovalDisabled({ SUPER_SHELL_NATIVE_APPROVAL: value })).toBe(true);
+      expect(createNativeApprover({ platform: 'darwin', env: { SUPER_SHELL_NATIVE_APPROVAL: value } })).toBeNull();
+    }
+  );
+
+  test.each([undefined, '', '   ', 'on', '1', 'true', 'yes', 'offf', 'o ff', 'disabled'])(
+    'SUPER_SHELL_NATIVE_APPROVAL=%j leaves the dialog on',
+    (value) => {
       expect(nativeApprovalDisabled({ SUPER_SHELL_NATIVE_APPROVAL: value })).toBe(false);
+      expect(createNativeApprover({ platform: 'darwin', env: { SUPER_SHELL_NATIVE_APPROVAL: value } })).toEqual(
+        expect.any(Function)
+      );
+    }
+  );
+
+  test('an unrecognized value warns once at startup and leaves the dialog on', () => {
+    const lines = [];
+    const approve = createNativeApprover({
+      platform: 'darwin',
+      env: { SUPER_SHELL_NATIVE_APPROVAL: 'disabled' },
+      log: (m) => lines.push(m),
+    });
+    expect(approve).toEqual(expect.any(Function));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/warning.*SUPER_SHELL_NATIVE_APPROVAL.*"disabled".*off, 0, false or no/);
+  });
+
+  test('an unset, empty or recognized value logs no warning', () => {
+    for (const value of [undefined, '', '  ', 'off', 'NO']) {
+      const lines = [];
+      createNativeApprover({ platform: 'darwin', env: { SUPER_SHELL_NATIVE_APPROVAL: value }, log: (m) => lines.push(m) });
+      expect(lines).toEqual([]);
     }
   });
 

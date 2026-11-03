@@ -48,7 +48,7 @@ const MAX_HELPER_OUTPUT = 64 * 1024;
 
 const DIALOG_TITLE = 'super-shell-mcp approval';
 
-/** The only value of SUPER_SHELL_NATIVE_APPROVAL that changes anything: it turns the dialog off. */
+/** The only setting that changes anything about the dialog: it can turn it off. */
 const OPT_OUT_VAR = 'SUPER_SHELL_NATIVE_APPROVAL';
 
 export const MAC_HELPER = '/usr/bin/osascript';
@@ -152,9 +152,22 @@ export function assertDialogArgumentsFit(args: readonly string[]): void {
   });
 }
 
-/** True only when SUPER_SHELL_NATIVE_APPROVAL is exactly `off`. Nothing can turn anything on. */
+/** Values of SUPER_SHELL_NATIVE_APPROVAL that turn the dialog off, case-insensitive and trimmed. */
+const OPT_OUT_VALUES: readonly string[] = ['off', '0', 'false', 'no'];
+
+/** True only when SUPER_SHELL_NATIVE_APPROVAL is an opt-out value. Nothing can turn anything on. */
 export function nativeApprovalDisabled(env: Record<string, string | undefined>): boolean {
-  return env[OPT_OUT_VAR] === 'off';
+  return OPT_OUT_VALUES.includes((env[OPT_OUT_VAR] ?? '').trim().toLowerCase());
+}
+
+/** A warning when SUPER_SHELL_NATIVE_APPROVAL is set to something that turns nothing off. */
+function optOutWarning(env: Record<string, string | undefined>): string | null {
+  const value = env[OPT_OUT_VAR];
+  if (value === undefined || value.trim() === '' || nativeApprovalDisabled(env)) return null;
+  return (
+    `warning: ${OPT_OUT_VAR}=${JSON.stringify(value)} is not recognized, so the native ` +
+    `approval dialog stays on. To turn it off, use off, 0, false or no.`
+  );
 }
 
 /** A helper program to run, and the platform whose rules apply to it. */
@@ -389,7 +402,7 @@ export interface NativeApproverOptions {
 
 /**
  * An approver that asks through a native dialog, or null when this platform has none
- * (anything but macOS and Windows) or SUPER_SHELL_NATIVE_APPROVAL=off.
+ * (anything but macOS and Windows) or SUPER_SHELL_NATIVE_APPROVAL is off, 0, false or no.
  *
  * Resolves true only on an explicit Approve. Dialogs are shown one at a time; each
  * request's timeout starts when its dialog is shown. An oversized message or a helper
@@ -404,6 +417,10 @@ export function createNativeApprover(options: NativeApproverOptions = {}): Appro
   const env = options.env ?? process.env;
   if (platform !== 'darwin' && platform !== 'win32') return null;
   if (nativeApprovalDisabled(env)) return null;
+  const log = options.log ?? (() => {});
+  // Called once, at startup: an unrecognized opt-out is reported, and turns nothing off.
+  const warning = optOutWarning(env);
+  if (warning) log(warning);
 
   const timeoutMs = options.timeoutMs ?? APPROVAL_TIMEOUT_MS;
   const run =
@@ -411,7 +428,6 @@ export function createNativeApprover(options: NativeApproverOptions = {}): Appro
     ((invocation, killAfterMs, { signal }) =>
       runHelper(invocation, killAfterMs, defaultDeps, signal));
   const verifyHelper = options.verifyHelper ?? defaultVerifyHelper;
-  const log = options.log ?? (() => {});
 
   const ask = async (message: string, signal?: AbortSignal): Promise<boolean> => {
     // Checked when this request's turn comes: a cancelled request is never shown.

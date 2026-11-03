@@ -185,6 +185,7 @@ For Windows users, the configuration file is typically located at `%APPDATA%\Cla
 ### Environment Variables
 
 - `SUPER_SHELL_COMMAND_TIMEOUT`: optional override (milliseconds) for the default 30s command timeout.
+- `SUPER_SHELL_NATIVE_APPROVAL`: `off`, `0`, `false` or `no` (any case, surrounding spaces ignored) turns the system approval dialog off. Any other value leaves it on and logs a warning at startup. Nothing turns an approval channel on.
 
 Removed in 3.0.0. If any of these is set, **the server refuses to start** and says why. Remove them from your configuration:
 
@@ -255,7 +256,7 @@ A `requires_approval` command runs only after a human approves it. The server as
 1. **The client's own prompt**, if the client declared form-mode MCP **`elicitation`** (Claude Code does). Tick "Run this command" and accept.
 2. **Otherwise, a system dialog** on macOS and Windows. Claude Desktop doesn't declare elicitation for local servers, so this is how approval works there. The server shows the dialog itself, so nothing the model can call can answer it. Click **Approve** to run the command. **Deny**, Escape, closing the dialog, or 10 minutes with no answer all refuse.
 
-On Linux with a client that has no elicitation, or with `SUPER_SHELL_NATIVE_APPROVAL=off` set, approval-gated commands are refused; safe commands still work.
+On Linux with a client that has no elicitation, or with `SUPER_SHELL_NATIVE_APPROVAL` set to `off`, `0`, `false` or `no` (any case), approval-gated commands are refused; safe commands still work. Any other value leaves the dialog on and logs a warning at startup.
 
 Either way, the prompt shows the exact program path, the working directory, and each argument on its own numbered line with its length. Non-printable characters, characters that Markdown or HTML would interpret, runs of two or more spaces, and leading or trailing spaces are shown as `\uXXXX` escapes. A prompt over 8000 characters is refused rather than truncated. The system dialog, which can't scroll, refuses anything over 1500 characters or 30 lines (word-wrapped at 45 characters), and any single argument over 300 characters as shown. A decline, cancel, error or timeout refuses and nothing runs. If the client cancels or times out the tool call while you are being asked (many clients give up after 60 seconds), the prompt is withdrawn and the command is not run, even if Approve is clicked afterwards; a command already running is killed. The model has no tool for approving anything, and `sampling` is never treated as approval.
 
@@ -423,7 +424,7 @@ These practices ensure the MCP server can be started automatically by the MCP cl
    - **Solution**: Set `SUPER_SHELL_COMMAND_TIMEOUT` (milliseconds)
 
 3. **"requires approval, and no approval channel is available"**
-   - **Issue**: Your MCP client can't ask you, and no system dialog is available (Linux, a headless session, or `SUPER_SHELL_NATIVE_APPROVAL=off`)
+   - **Issue**: Your MCP client can't ask you, and no system dialog is available (Linux, a headless session, or `SUPER_SHELL_NATIVE_APPROVAL=off`, `0`, `false` or `no`)
    - **Solution**: Use a client that supports MCP form elicitation, or run the server on macOS or Windows in a desktop session. Safe commands still work.
 
 4. **"Argument ... is not permitted"**

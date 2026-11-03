@@ -64,7 +64,7 @@ class SuperShellMcpServer {
       native
         ? `Approval: MCP form elicitation, else a native dialog (${process.platform})`
         : 'Approval: MCP form elicitation only (no native dialog on this platform, or ' +
-            'SUPER_SHELL_NATIVE_APPROVAL=off)'
+            'SUPER_SHELL_NATIVE_APPROVAL turned it off)'
     );
     this.commandService = new CommandService({
       defaultTimeout: options.defaultTimeout,
