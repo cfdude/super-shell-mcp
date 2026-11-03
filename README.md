@@ -254,7 +254,7 @@ The program then runs with no shell, a minimal constructed environment (`PATH` s
 A `requires_approval` command runs only after a human approves it. The server asks in one of two ways, and never both:
 
 1. **The client's own prompt**, if the client declared form-mode MCP **`elicitation`** (Claude Code does). Tick "Run this command" and accept.
-2. **Otherwise, a system dialog** on macOS and Windows. Claude Desktop doesn't declare elicitation for local servers, so this is how approval works there. The server shows the dialog itself, so nothing the model can call can answer it. Click **Approve** to run the command. **Deny**, Escape, closing the dialog, or 10 minutes with no answer all refuse.
+2. **Otherwise, a system dialog** on macOS and Windows. Claude Desktop doesn't declare elicitation for local servers, so this is how approval works there. The server shows the dialog itself, so nothing the model can call can answer it. Click **Approve** to run the command. **Deny**, Escape, closing the dialog, or 10 minutes with no answer all refuse. The title names the client and numbers each dialog. Only one super-shell-mcp dialog is on screen at a time, even across several servers. After a dialog closes, the next waits 1.5 seconds. A request identical to one already waiting is refused, and after 3 denials or unanswered dialogs within 5 minutes the dialog is refused for 5 minutes.
 
 On Linux with a client that has no elicitation, or with `SUPER_SHELL_NATIVE_APPROVAL` set to `off`, `0`, `false` or `no` (any case), approval-gated commands are refused; safe commands still work. Any other value leaves the dialog on and logs a warning at startup.
 
