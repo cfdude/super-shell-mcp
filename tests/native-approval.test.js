@@ -12,8 +12,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { APPROVAL_TIMEOUT_MS, PromptTooLargeError, formatApprovalMessage } from '../build/approval.js';
 import {
+  DIALOG_WRAP_CHARS,
   DialogTooLargeError,
   HELPER_GRACE_MS,
+  MAX_DIALOG_ARG_CHARS,
   MAC_DIALOG_SCRIPT,
   MAX_DIALOG_CHARS,
   MAX_DIALOG_LINES,
@@ -21,6 +23,7 @@ import {
   WINDOWS_PROMPT_VAR,
   assertDialogFits,
   createNativeApprover,
+  dialogVisualLines,
   isHelperApproval,
   macDialogInvocation,
   nativeApprovalDisabled,
@@ -59,9 +62,10 @@ const dirs = [];
 afterAll(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
 
 describe('dialog size cap', () => {
-  test('a message at the character cap fits; one character more is refused', () => {
-    expect(() => assertDialogFits('x'.repeat(MAX_DIALOG_CHARS))).not.toThrow();
-    expect(() => assertDialogFits('x'.repeat(MAX_DIALOG_CHARS + 1))).toThrow(DialogTooLargeError);
+  test('a full dialog fits; the character cap still applies on its own', () => {
+    // 30 lines of 45 characters is the most the dialog holds, under 1500 characters.
+    expect(() => assertDialogFits(Array(MAX_DIALOG_LINES).fill('x'.repeat(45)).join('\n'))).not.toThrow();
+    expect(() => assertDialogFits('x'.repeat(MAX_DIALOG_CHARS + 1))).toThrow(/1501 characters/);
   });
 
   test('a message at the line cap fits; one line more is refused', () => {
@@ -71,15 +75,70 @@ describe('dialog size cap', () => {
     );
   });
 
-  test('lines count as the lines they wrap to at 60 characters', () => {
-    // 29 short lines plus one of 61 characters: 31 visual lines.
-    const wrapped = [...Array(29).fill('a'), 'b'.repeat(61)].join('\n');
+  test('a line counts as the lines it wraps to at 45 characters', () => {
+    expect(DIALOG_WRAP_CHARS).toBe(45);
+    // 29 short lines plus one word of 46 characters: 31 visual lines.
+    const wrapped = [...Array(29).fill('a'), 'b'.repeat(46)].join('\n');
     expect(wrapped.length).toBeLessThan(MAX_DIALOG_CHARS);
     expect(() => assertDialogFits(wrapped)).toThrow(/31 visual lines/);
-    // 29 short lines plus one of exactly 60: 30 visual lines, which fits.
-    expect(() => assertDialogFits([...Array(29).fill('a'), 'b'.repeat(60)].join('\n'))).not.toThrow();
+    // 29 short lines plus one of exactly 45: 30 visual lines, which fits.
+    expect(() => assertDialogFits([...Array(29).fill('a'), 'b'.repeat(45)].join('\n'))).not.toThrow();
     // An empty line still takes a line.
     expect(() => assertDialogFits(Array(MAX_DIALOG_LINES + 1).fill('').join('\n'))).toThrow(DialogTooLargeError);
+  });
+
+  test('word wrap is simulated: words that do not share a line each take their own', () => {
+    expect(dialogVisualLines('aaa bbb ccc')).toBe(1);
+    // Two 31-character words cannot share a 45-character line.
+    const w = 'w'.repeat(31);
+    expect(dialogVisualLines(`${w} ${w}`)).toBe(2);
+    // A word longer than the width takes ceil(length / width) lines of its own.
+    expect(dialogVisualLines(`a ${'x'.repeat(91)} b`)).toBe(5);
+    expect(dialogVisualLines('')).toBe(1);
+  });
+
+  test('1500 characters of 31-character words is refused: it wraps to one word a line', () => {
+    const line = Array(46).fill('w'.repeat(31)).join(' ');
+    expect(line.length).toBeLessThanOrEqual(MAX_DIALOG_CHARS);
+    // Counted as ceil(length / 60) this was 25 lines and fitted.
+    expect(Math.ceil(line.length / 60)).toBeLessThanOrEqual(MAX_DIALOG_LINES);
+    expect(dialogVisualLines(line)).toBe(46);
+    expect(() => assertDialogFits(line)).toThrow(DialogTooLargeError);
+  });
+
+  test('arguments of 31-character words, each under the argument cap, are refused together', async () => {
+    const run = fakeRunner(ok(MAC_YES));
+    const approve = createNativeApprover({ platform: 'darwin', env: {}, run, verifyHelper: (i) => i.program });
+    const arg = Array(8).fill('w'.repeat(31)).join(' ');
+    expect(arg.length).toBeLessThanOrEqual(MAX_DIALOG_ARG_CHARS);
+    const req = { ...request, args: [arg, arg, arg, arg] };
+    expect(formatApprovalMessage(req).length).toBeLessThan(MAX_DIALOG_CHARS);
+    await expect(approve(req)).rejects.toThrow(DialogTooLargeError);
+    expect(run.calls).toHaveLength(0);
+  });
+
+  test('a normal approval still fits', async () => {
+    const run = fakeRunner(ok(MAC_YES));
+    const approve = createNativeApprover({ platform: 'darwin', env: {}, run, verifyHelper: (i) => i.program });
+    const req = { command: 'cat', program: '/bin/cat', args: ['/Users/x/project/file.txt'], cwd: '/Users/x/project' };
+    expect(() => assertDialogFits(formatApprovalMessage(req))).not.toThrow();
+    await expect(approve(req)).resolves.toBe(true);
+  });
+
+  test('one argument over 300 escaped characters is refused in the dialog', async () => {
+    expect(MAX_DIALOG_ARG_CHARS).toBe(300);
+    const run = fakeRunner(ok(MAC_YES));
+    const approve = createNativeApprover({ platform: 'darwin', env: {}, run, verifyHelper: (i) => i.program });
+    await expect(approve({ ...request, args: ['a'.repeat(300)] })).resolves.toBe(true);
+    await expect(approve({ ...request, args: ['a'.repeat(301)] })).rejects.toThrow(
+      /argument 1 is 301 characters as shown.*limit 300/
+    );
+    // Measured as shown: 51 characters escaped six-fold are 306.
+    await expect(approve({ ...request, args: ['ok', '<'.repeat(51)] })).rejects.toThrow(
+      /argument 2 is 306 characters/
+    );
+    expect(run.calls).toHaveLength(1);
+    expect(new DialogTooLargeError('x')).toBeInstanceOf(PromptTooLargeError);
   });
 
   test('a short prompt with one long padded argument no longer fits', () => {

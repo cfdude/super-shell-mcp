@@ -13,6 +13,7 @@ import * as path from 'path';
 import {
   APPROVAL_TIMEOUT_MS,
   PromptTooLargeError,
+  escapeForPrompt,
   formatApprovalMessage,
 } from './approval.js';
 import { assertTrustedPosixExecutable } from './program-resolver.js';
@@ -29,11 +30,15 @@ import { POSIX_TRUSTED_DIRS, windowsSystemRoot } from './utils/platform-utils.js
 /**
  * Largest message a dialog shows. A macOS dialog cannot scroll, so text past what fits
  * could hide arguments; a longer message is refused, never truncated. Lines are counted
- * as the lines they wrap to, at DIALOG_WRAP_CHARS characters each.
+ * as they word-wrap at DIALOG_WRAP_CHARS characters, a pessimistic width for escaped ASCII
+ * in the dialog's proportional font (wide glyphs such as W and M fit fewer than 60).
  */
 export const MAX_DIALOG_CHARS = 1500;
 export const MAX_DIALOG_LINES = 30;
-export const DIALOG_WRAP_CHARS = 60;
+export const DIALOG_WRAP_CHARS = 45;
+
+/** Longest single argument the dialog shows, measured escaped, as the human sees it. */
+export const MAX_DIALOG_ARG_CHARS = 300;
 
 /** Extra time, past the dialog's own timeout, before the server kills the helper. */
 export const HELPER_GRACE_MS = 5000;
@@ -89,11 +94,35 @@ const WINDOWS_APPROVED = 'APPROVE';
 /** Thrown when a message is too large to show in full in a dialog. */
 export class DialogTooLargeError extends PromptTooLargeError {}
 
-/** Lines a message takes on screen: each line wraps to ceil(length / 60) lines, at least 1. */
+/**
+ * Lines a message takes on screen, simulating word wrap pessimistically at
+ * DIALOG_WRAP_CHARS: words are broken at spaces and placed greedily, a word longer than
+ * the width takes ceil(length / width) lines of its own, and an empty line takes one.
+ */
 export function dialogVisualLines(message: string): number {
-  return message
-    .split('\n')
-    .reduce((sum, line) => sum + Math.max(1, Math.ceil(line.length / DIALOG_WRAP_CHARS)), 0);
+  const width = DIALOG_WRAP_CHARS;
+  let total = 0;
+  for (const line of message.split('\n')) {
+    let lines = 0;
+    let used = -1; // characters on the current line; -1 when no line is open
+    for (const word of line.split(' ')) {
+      if (word.length > width) {
+        if (used >= 0) lines += 1;
+        lines += Math.ceil(word.length / width);
+        used = -1;
+      } else if (used < 0) {
+        used = word.length;
+      } else if (used + 1 + word.length <= width) {
+        used += 1 + word.length;
+      } else {
+        lines += 1;
+        used = word.length;
+      }
+    }
+    if (used >= 0) lines += 1;
+    total += Math.max(1, lines);
+  }
+  return total;
 }
 
 /** @throws DialogTooLargeError past MAX_DIALOG_CHARS characters or MAX_DIALOG_LINES visual lines */
@@ -103,10 +132,24 @@ export function assertDialogFits(message: string): void {
     throw new DialogTooLargeError(
       `The approval message is ${message.length} characters and ${lines} visual lines, too ` +
         `large for the approval dialog (limit ${MAX_DIALOG_CHARS} characters or ` +
-        `${MAX_DIALOG_LINES} lines of ${DIALOG_WRAP_CHARS} characters), which cannot scroll. ` +
-        'Refusing; split the work into smaller commands.'
+        `${MAX_DIALOG_LINES} lines wrapped at ${DIALOG_WRAP_CHARS} characters), which cannot ` +
+        'scroll. Refusing; split the work into smaller commands.'
     );
   }
+}
+
+/** @throws DialogTooLargeError when one argument, escaped as shown, exceeds MAX_DIALOG_ARG_CHARS */
+export function assertDialogArgumentsFit(args: readonly string[]): void {
+  args.forEach((arg, i) => {
+    const shown = escapeForPrompt(arg).length - 2; // without the surrounding quotes
+    if (shown > MAX_DIALOG_ARG_CHARS) {
+      throw new DialogTooLargeError(
+        `Approval argument ${i + 1} is ${shown} characters as shown, too long for the ` +
+          `approval dialog (limit ${MAX_DIALOG_ARG_CHARS} per argument), which cannot scroll. ` +
+          'Refusing; split the work into smaller commands.'
+      );
+    }
+  });
 }
 
 /** True only when SUPER_SHELL_NATIVE_APPROVAL is exactly `off`. Nothing can turn anything on. */
@@ -406,6 +449,7 @@ export function createNativeApprover(options: NativeApproverOptions = {}): Appro
   return async (request: ApprovalRequest, approval: ApprovalOptions = {}): Promise<boolean> => {
     const { signal } = approval;
     // Checked before queueing: an oversized request is refused without showing anything.
+    assertDialogArgumentsFit(request.args);
     const message = formatApprovalMessage(request);
     assertDialogFits(message);
     const turn = queue.then(() => ask(message, signal));
