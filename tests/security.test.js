@@ -1017,8 +1017,19 @@ describe('approval prompt layout and size', () => {
     const msg = formatApprovalMessage(req(['a', 'a   ', 'two words']));
     expect(msg).toContain('Arguments (3):');
     expect(msg).toContain('  1. length 1: "a"');
-    expect(msg).toContain('  2. length 4: "a   "');
+    expect(msg).toContain('  2. length 4: "a\\u0020\\u0020\\u0020"');
     expect(msg).toContain('  3. length 9: "two words"');
+  });
+
+  test.each([
+    ['a single interior space stays', 'two words', '"two words"'],
+    ['every space of a run of two or more is escaped', 'a  b   c', '"a\\u0020\\u0020b\\u0020\\u0020\\u0020c"'],
+    ['a leading space is escaped', ' a b', '"\\u0020a b"'],
+    ['a trailing space is escaped', 'a b ', '"a b\\u0020"'],
+    ['a lone space is escaped', ' ', '"\\u0020"'],
+    ['padding of a thousand spaces is visible', `a${' '.repeat(1000)}b`, `"a${'\\u0020'.repeat(1000)}b"`],
+  ])('spaces in the prompt: %s', (_label, value, expected) => {
+    expect(escapeForPrompt(value)).toBe(expected);
   });
 
   test('no arguments is stated, not left blank', () => {

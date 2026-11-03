@@ -26,15 +26,21 @@ export class PromptTooLargeError extends Error {}
 const PROMPT_ESCAPE = /[^\x20-\x7e]|["<>&`*_[\]\\|]/g;
 
 /**
- * Render a value for the approval prompt, quoted, with PROMPT_ESCAPE characters shown as
- * visible `\uXXXX` escapes. An argument then cannot hide text, reorder the prompt with
- * bidirectional controls, fake extra lines, or change how a client renders the prompt.
+ * Spaces that could hide or pad text: each space of a run of two or more, and a space at
+ * the start or end of a value. A single space between words stays readable as it is.
+ */
+const PROMPT_SPACES = / {2,}|^ | $/g;
+
+/**
+ * Render a value for the approval prompt, quoted, with PROMPT_ESCAPE characters and
+ * PROMPT_SPACES shown as visible `\uXXXX` escapes. An argument then cannot hide text,
+ * reorder the prompt with bidirectional controls, fake extra lines, pad itself out of
+ * view, or change how a client renders the prompt.
  */
 export function escapeForPrompt(value: string): string {
-  const escaped = value.replace(
-    PROMPT_ESCAPE,
-    (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`
-  );
+  const escaped = value
+    .replace(PROMPT_ESCAPE, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`)
+    .replace(PROMPT_SPACES, (run) => '\\u0020'.repeat(run.length));
   return `"${escaped}"`;
 }
 

@@ -10,7 +10,7 @@ import { EventEmitter } from 'node:events';
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { APPROVAL_TIMEOUT_MS, PromptTooLargeError } from '../build/approval.js';
+import { APPROVAL_TIMEOUT_MS, PromptTooLargeError, formatApprovalMessage } from '../build/approval.js';
 import {
   DialogTooLargeError,
   HELPER_GRACE_MS,
@@ -68,6 +68,28 @@ describe('dialog size cap', () => {
     expect(() => assertDialogFits(Array(MAX_DIALOG_LINES + 1).fill('a').join('\n'))).toThrow(
       /too large for the approval dialog/
     );
+  });
+
+  test('lines count as the lines they wrap to at 60 characters', () => {
+    // 29 short lines plus one of 61 characters: 31 visual lines.
+    const wrapped = [...Array(29).fill('a'), 'b'.repeat(61)].join('\n');
+    expect(wrapped.length).toBeLessThan(MAX_DIALOG_CHARS);
+    expect(() => assertDialogFits(wrapped)).toThrow(/31 visual lines/);
+    // 29 short lines plus one of exactly 60: 30 visual lines, which fits.
+    expect(() => assertDialogFits([...Array(29).fill('a'), 'b'.repeat(60)].join('\n'))).not.toThrow();
+    // An empty line still takes a line.
+    expect(() => assertDialogFits(Array(MAX_DIALOG_LINES + 1).fill('').join('\n'))).toThrow(DialogTooLargeError);
+  });
+
+  test('a short prompt with one long padded argument no longer fits', () => {
+    const msg = formatApprovalMessage({
+      command: 'cp',
+      program: '/bin/cp',
+      args: [`/tmp/notes.txt${' '.repeat(170)}/etc/x`, '/tmp/y'],
+      cwd: '/',
+    });
+    expect(msg.length).toBeLessThan(MAX_DIALOG_CHARS);
+    expect(() => assertDialogFits(msg)).toThrow(DialogTooLargeError);
   });
 
   test('the cap refusal is a PromptTooLargeError, so the user is told why', () => {

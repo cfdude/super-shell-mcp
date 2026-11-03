@@ -28,10 +28,12 @@ import { POSIX_TRUSTED_DIRS, windowsSystemRoot } from './utils/platform-utils.js
 
 /**
  * Largest message a dialog shows. A macOS dialog cannot scroll, so text past what fits
- * could hide arguments; a longer message is refused, never truncated.
+ * could hide arguments; a longer message is refused, never truncated. Lines are counted
+ * as the lines they wrap to, at DIALOG_WRAP_CHARS characters each.
  */
 export const MAX_DIALOG_CHARS = 1500;
 export const MAX_DIALOG_LINES = 30;
+export const DIALOG_WRAP_CHARS = 60;
 
 /** Extra time, past the dialog's own timeout, before the server kills the helper. */
 export const HELPER_GRACE_MS = 5000;
@@ -87,14 +89,22 @@ const WINDOWS_APPROVED = 'APPROVE';
 /** Thrown when a message is too large to show in full in a dialog. */
 export class DialogTooLargeError extends PromptTooLargeError {}
 
-/** @throws DialogTooLargeError past MAX_DIALOG_CHARS characters or MAX_DIALOG_LINES lines */
+/** Lines a message takes on screen: each line wraps to ceil(length / 60) lines, at least 1. */
+export function dialogVisualLines(message: string): number {
+  return message
+    .split('\n')
+    .reduce((sum, line) => sum + Math.max(1, Math.ceil(line.length / DIALOG_WRAP_CHARS)), 0);
+}
+
+/** @throws DialogTooLargeError past MAX_DIALOG_CHARS characters or MAX_DIALOG_LINES visual lines */
 export function assertDialogFits(message: string): void {
-  const lines = message.split('\n').length;
+  const lines = dialogVisualLines(message);
   if (message.length > MAX_DIALOG_CHARS || lines > MAX_DIALOG_LINES) {
     throw new DialogTooLargeError(
-      `The approval message is ${message.length} characters and ${lines} lines, too large for ` +
-        `the approval dialog (limit ${MAX_DIALOG_CHARS} characters or ${MAX_DIALOG_LINES} lines), ` +
-        'which cannot scroll. Refusing; split the work into smaller commands.'
+      `The approval message is ${message.length} characters and ${lines} visual lines, too ` +
+        `large for the approval dialog (limit ${MAX_DIALOG_CHARS} characters or ` +
+        `${MAX_DIALOG_LINES} lines of ${DIALOG_WRAP_CHARS} characters), which cannot scroll. ` +
+        'Refusing; split the work into smaller commands.'
     );
   }
 }
