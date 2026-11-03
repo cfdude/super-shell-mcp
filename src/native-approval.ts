@@ -3,8 +3,8 @@
  * elicitation (Claude Desktop declares no form elicitation for local servers).
  *
  * The dialog belongs to the operating system, not to the MCP connection, so nothing the
- * model sends can answer it. The prompt is always passed as data (an argv element on
- * macOS, an environment variable on Windows) to a constant script, and the helper is
+ * model sends can answer it. The prompt is always passed as data, in an environment
+ * variable (never argv, which `ps` shows), to a constant script, and the helper is
  * started from a fixed absolute path, never from PATH.
  */
 import { spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from 'child_process';
@@ -54,23 +54,30 @@ const OPT_OUT_VAR = 'SUPER_SHELL_NATIVE_APPROVAL';
 export const MAC_HELPER = '/usr/bin/osascript';
 
 /**
- * AppleScript run by osascript. Constant: the message is `item 1 of argv` and the timeout
- * in seconds is `item 2 of argv`. Deny is both the default button (Return) and the cancel
- * button (Escape); cancel makes osascript exit non-zero with error -128.
+ * Environment variable carrying the message to the dialog script, on both platforms.
+ * An environment variable, not argv, so other users cannot read the prompt with `ps`.
+ */
+export const PROMPT_VAR = 'SUPER_SHELL_APPROVAL_PROMPT';
+
+/** The same variable, under its earlier Windows-only name. */
+export const WINDOWS_PROMPT_VAR = PROMPT_VAR;
+
+/**
+ * AppleScript run by osascript. Constant: the message is read from PROMPT_VAR with
+ * `system attribute`, the title is `item 1 of argv` and the timeout in seconds is
+ * `item 2 of argv`. Deny is both the default button (Return) and the cancel button
+ * (Escape); cancel makes osascript exit non-zero with error -128.
  */
 export const MAC_DIALOG_SCRIPT = [
   'on run argv',
-  `display dialog (item 1 of argv) with title "${DIALOG_TITLE}" buttons {"Deny", "Approve"} ` +
-    'default button "Deny" cancel button "Deny" with icon caution ' +
-    'giving up after ((item 2 of argv) as integer)',
+  `display dialog (system attribute "${PROMPT_VAR}") with title (item 1 of argv) ` +
+    'buttons {"Deny", "Approve"} default button "Deny" cancel button "Deny" ' +
+    'with icon caution giving up after ((item 2 of argv) as integer)',
   'end run',
 ].join('\n');
 
 /** What osascript prints, and the only thing it may print, when Approve was clicked. */
 const MAC_APPROVED = 'button returned:Approve, gave up:false';
-
-/** Environment variable carrying the message to the Windows script. */
-export const WINDOWS_PROMPT_VAR = 'SUPER_SHELL_APPROVAL_PROMPT';
 
 /**
  * PowerShell run on Windows. Constant: the message is read from WINDOWS_PROMPT_VAR. The
@@ -191,17 +198,22 @@ export interface HelperOutcome {
   aborted?: true;
 }
 
-/** osascript with the constant script; the message and timeout are data after `--`. */
+/**
+ * osascript with the constant script. The message goes in PROMPT_VAR; the title and the
+ * timeout are data after `--`. The environment is PATH, well-formed locale names and
+ * PROMPT_VAR, nothing else.
+ */
 export function macDialogInvocation(
   message: string,
   timeoutMs: number,
-  parentEnv: Record<string, string | undefined> = process.env
+  parentEnv: Record<string, string | undefined> = process.env,
+  title: string = DIALOG_TITLE
 ): HelperInvocation {
   const seconds = Math.max(1, Math.ceil(timeoutMs / 1000));
   return {
     program: MAC_HELPER,
-    args: ['-e', MAC_DIALOG_SCRIPT, '--', message, String(seconds)],
-    env: buildChildEnv(POSIX_TRUSTED_DIRS, 'darwin', parentEnv),
+    args: ['-e', MAC_DIALOG_SCRIPT, '--', title, String(seconds)],
+    env: { ...buildChildEnv(POSIX_TRUSTED_DIRS, 'darwin', parentEnv), [PROMPT_VAR]: message },
     platform: 'darwin',
   };
 }

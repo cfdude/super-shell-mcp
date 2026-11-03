@@ -19,6 +19,7 @@ import {
   MAC_DIALOG_SCRIPT,
   MAX_DIALOG_CHARS,
   MAX_DIALOG_LINES,
+  PROMPT_VAR,
   WINDOWS_DIALOG_SCRIPT,
   WINDOWS_PROMPT_VAR,
   assertDialogFits,
@@ -220,19 +221,22 @@ describe('opt-out and platform support', () => {
 describe('macOS invocation: the prompt is data, never code', () => {
   const hostile = 'x" & (do shell script "touch /tmp/pwned") & "\nend run';
 
-  test('fixed helper path, constant script, prompt only as an argv element after --', () => {
+  test('fixed helper path, constant script, prompt only in an env var, never in argv', () => {
     const inv = macDialogInvocation(hostile, APPROVAL_TIMEOUT_MS, {});
     expect(inv.program).toBe('/usr/bin/osascript');
-    expect(inv.args).toEqual(['-e', MAC_DIALOG_SCRIPT, '--', hostile, '600']);
+    expect(inv.args).toEqual(['-e', MAC_DIALOG_SCRIPT, '--', 'super-shell-mcp approval', '600']);
     expect(macDialogInvocation('other', 1000, {}).args[1]).toBe(MAC_DIALOG_SCRIPT);
     expect(MAC_DIALOG_SCRIPT).not.toContain('pwned');
-    expect(Object.values(inv.env).join('\n')).not.toContain('pwned');
+    // Visible to `ps` as argv; the prompt must not be.
+    expect(inv.args.join('\n')).not.toContain('pwned');
+    expect(inv.env[PROMPT_VAR]).toBe(hostile);
   });
 
   test('the script shows a caution dialog whose default and cancel button are Deny', () => {
+    expect(PROMPT_VAR).toBe('SUPER_SHELL_APPROVAL_PROMPT');
     expect(MAC_DIALOG_SCRIPT).toMatch(/^on run argv\n/);
-    expect(MAC_DIALOG_SCRIPT).toContain('display dialog (item 1 of argv)');
-    expect(MAC_DIALOG_SCRIPT).toContain('with title "super-shell-mcp approval"');
+    expect(MAC_DIALOG_SCRIPT).toContain('display dialog (system attribute "SUPER_SHELL_APPROVAL_PROMPT")');
+    expect(MAC_DIALOG_SCRIPT).toContain('with title (item 1 of argv)');
     expect(MAC_DIALOG_SCRIPT).toContain('buttons {"Deny", "Approve"}');
     expect(MAC_DIALOG_SCRIPT).toContain('default button "Deny"');
     expect(MAC_DIALOG_SCRIPT).toContain('cancel button "Deny"');
@@ -254,7 +258,25 @@ describe('macOS invocation: the prompt is data, never code', () => {
       OSA_LIBRARY_PATH: '/attacker/osa',
       LANG: 'en_US.UTF-8',
     });
-    expect(inv.env).toEqual({ PATH: '/bin:/usr/bin:/usr/sbin:/sbin', LANG: 'en_US.UTF-8' });
+    expect(inv.env).toEqual({
+      PATH: '/bin:/usr/bin:/usr/sbin:/sbin',
+      LANG: 'en_US.UTF-8',
+      [PROMPT_VAR]: 'm',
+    });
+  });
+
+  const mtest = process.platform === 'darwin' ? test : test.skip;
+  mtest('osascript reads the prompt back exactly through system attribute (no UI)', () => {
+    // Same argv shape and env as the dialog, but the script only returns the attribute.
+    const unit = 'q"uote\\back\\\\slash \\u0020\\u202e end\nline "two"\n';
+    const message = unit.repeat(Math.ceil(9000 / unit.length));
+    const inv = macDialogInvocation(message, 1000, { LANG: 'en_US.UTF-8' });
+    const script = 'on run argv\nreturn system attribute "SUPER_SHELL_APPROVAL_PROMPT"\nend run';
+    const out = execFileSync('/usr/bin/osascript', ['-e', script, ...inv.args.slice(2)], {
+      env: inv.env,
+      encoding: 'utf8',
+    });
+    expect(out.slice(0, -1)).toBe(message);
   });
 });
 
@@ -410,8 +432,8 @@ describe('native approver', () => {
     const approve = createNativeApprover({ platform: 'darwin', env: {}, run, verifyHelper, timeoutMs: 4000 });
     await approve({ ...request, args: ['a\u202eb'] });
     const [{ invocation, killAfterMs }] = run.calls;
-    expect(invocation.args[3]).toContain('Approve only if you intended this exact command.');
-    expect(invocation.args[3]).toContain('"a\\u202eb"');
+    expect(invocation.env[PROMPT_VAR]).toContain('Approve only if you intended this exact command.');
+    expect(invocation.env[PROMPT_VAR]).toContain('"a\\u202eb"');
     expect(invocation.args[4]).toBe('4');
     expect(killAfterMs).toBe(4000 + HELPER_GRACE_MS);
   });
@@ -473,13 +495,13 @@ describe('native approver', () => {
     const second = approve({ ...request, args: ['second'] });
     await new Promise((r) => setTimeout(r, 20));
     expect(pending).toHaveLength(1);
-    expect(pending[0].invocation.args[3]).toContain('"first"');
+    expect(pending[0].invocation.env[PROMPT_VAR]).toContain('"first"');
 
     pending[0].resolve(ok(MAC_YES));
     await expect(first).resolves.toBe(true);
     await new Promise((r) => setTimeout(r, 20));
     expect(pending).toHaveLength(2);
-    expect(pending[1].invocation.args[3]).toContain('"second"');
+    expect(pending[1].invocation.env[PROMPT_VAR]).toContain('"second"');
     pending[1].resolve(ok('button returned:, gave up:true'));
     await expect(second).resolves.toBe(false);
   });
@@ -604,7 +626,7 @@ describe('native approver: cancellation', () => {
     const next = approve({ ...request, args: ['next'] });
     await new Promise((r) => setTimeout(r, 20));
     expect(run.pending).toHaveLength(2);
-    expect(run.pending[1].invocation.args[3]).toContain('"next"');
+    expect(run.pending[1].invocation.env[PROMPT_VAR]).toContain('"next"');
     run.pending[1].resolve(ok(MAC_YES));
     await expect(next).resolves.toBe(true);
   });
