@@ -39,6 +39,7 @@ import {
   WINDOWS_PROMPT_VAR,
   assertDialogFits,
   createDialogLock,
+  MAX_LOCK_HOLD_MS,
   createNativeApprover,
   defaultDialogLockDir,
   dialogTitle,
@@ -1284,6 +1285,18 @@ describe('cross-process dialog lock', () => {
     expect(readFileSync(file, 'utf8')).toBe('4242');
     handle.release();
     expect(existsSync(file)).toBe(false);
+  });
+
+  test('a lock older than any dialog can last is stale even if its pid looks alive (pid reuse)', async () => {
+    const dir = lockDir();
+    const held = await lockAt(dir, { pid: 7007, isAlive: () => true }).acquire({ timeoutMs: 1000 });
+    const old = (Date.now() - MAX_LOCK_HOLD_MS - 1000) / 1000;
+    utimesSync(join(dir, LOCK_FILE), old, old);
+    const got = await lockAt(dir, { pid: 7008, isAlive: () => true }).acquire({ timeoutMs: 1000 });
+    expect(got).not.toBeNull();
+    expect(readFileSync(join(dir, LOCK_FILE), 'utf8')).toBe('7008');
+    got.release();
+    held.release();
   });
 
   test('a second process waits while the first holds the lock, then gets it', async () => {

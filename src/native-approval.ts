@@ -513,6 +513,12 @@ export interface DialogLockOptions {
 const LOCK_FILE = 'dialog.lock';
 /** A lock file whose pid cannot be read yet is held for this long before it counts as stale. */
 const UNREADABLE_LOCK_STALE_MS = 5000;
+/**
+ * No dialog can hold the lock longer than this: the approval timeout, the helper's grace,
+ * and a minute of margin. An older lock is stale even if its pid looks alive, because
+ * after a crash the pid may now belong to an unrelated process.
+ */
+export const MAX_LOCK_HOLD_MS = APPROVAL_TIMEOUT_MS + HELPER_GRACE_MS + 60_000;
 
 /** The per-user lock directory under the temp directory. */
 export function defaultDialogLockDir(platform: string = process.platform): string {
@@ -627,7 +633,8 @@ export function createDialogLock(options: DialogLockOptions = {}): DialogLock {
   const isStale = (holder: { pid: number | null; mtimeMs: number }) =>
     holder.pid === null
       ? Date.now() - holder.mtimeMs > UNREADABLE_LOCK_STALE_MS
-      : holder.pid !== pid && !isAlive(holder.pid);
+      : holder.pid !== pid &&
+        (Date.now() - holder.mtimeMs > MAX_LOCK_HOLD_MS || !isAlive(holder.pid));
 
   return {
     async acquire({ signal, timeoutMs }) {
