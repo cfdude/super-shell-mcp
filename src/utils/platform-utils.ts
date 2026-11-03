@@ -33,12 +33,37 @@ export const POSIX_TRUSTED_DIRS: readonly string[] = Object.freeze([
 ]);
 
 /**
- * The Windows system directory, `%SystemRoot%\System32`.
- * Falls back to `C:\Windows` when SystemRoot is unset or not an absolute path.
+ * A local drive path with one plain component (`C:\\Windows`): no UNC share, no device or
+ * NT-namespace path, no drive-relative path, no `.` or `..`, no character Windows forbids.
  */
-export function windowsSystemRoot(env: Record<string, string | undefined> = process.env): string {
+// eslint-disable-next-line no-control-regex -- control characters are what it refuses
+const WINDOWS_SYSTEM_ROOT = /^[A-Za-z]:\\[^\\/:*?"<>|\x00-\x1f]+$/;
+
+const warnedSystemRoots = new Set<string>();
+
+/** Warn on stderr, once per distinct value, so a bad SystemRoot is seen but not repeated. */
+function warnOnce(message: string): void {
+  if (warnedSystemRoots.has(message)) return;
+  warnedSystemRoots.add(message);
+  process.stderr.write(`super-shell-mcp: warning: ${message}\n`);
+}
+
+/**
+ * The Windows directory, `%SystemRoot%`. Only a local drive path with one plain
+ * component is used; anything else (unset, UNC, device path, `..`) falls back to
+ * `C:\\Windows`, with a warning.
+ */
+export function windowsSystemRoot(
+  env: Record<string, string | undefined> = process.env,
+  warn: (message: string) => void = warnOnce
+): string {
   const root = env.SystemRoot || env.SYSTEMROOT;
-  return root && path.win32.isAbsolute(root) ? root : 'C:\\Windows';
+  if (root && WINDOWS_SYSTEM_ROOT.test(root) && !/^[A-Za-z]:\\\.+$/.test(root)) return root;
+  warn(
+    `SystemRoot ${root === undefined ? 'is unset' : `${JSON.stringify(root)} is not a local drive path`}; ` +
+      'using C:\\Windows.'
+  );
+  return 'C:\\Windows';
 }
 
 /**

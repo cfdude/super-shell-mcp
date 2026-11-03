@@ -33,6 +33,7 @@ import {
   stopChild,
   track,
 } from '../build/services/command-service.js';
+import { windowsSystemRoot } from '../build/utils/platform-utils.js';
 
 const AbortController = globalThis.AbortController;
 
@@ -191,6 +192,53 @@ describe('Windows invocation (pure logic; Windows itself is unverified)', () => 
       'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
     );
     expect(windowsDialogInvocation('m', {}).env.SystemRoot).toBe('C:\\Windows');
+  });
+
+  test.each([
+    ['C:\\Windows', 'C:\\Windows'],
+    ['d:\\WINNT', 'd:\\WINNT'],
+    ['C:\\My Windows', 'C:\\My Windows'],
+  ])('a local drive SystemRoot %s is used', (value, expected) => {
+    const warnings = [];
+    expect(windowsSystemRoot({ SystemRoot: value }, (m) => warnings.push(m))).toBe(expected);
+    expect(warnings).toEqual([]);
+  });
+
+  test.each([
+    ['UNC share', '\\\\attacker\\share'],
+    ['device path', '\\\\?\\C:\\Windows'],
+    ['dot device path', '\\\\.\\C:\\Windows'],
+    ['drive-relative', 'C:Windows'],
+    ['drive root', 'C:\\'],
+    ['nested, escaping upwards', 'C:\\Windows\\..\\Users\\x'],
+    ['dot-dot component', 'C:\\..'],
+    ['dot component', 'C:\\.'],
+    ['forward slash', 'C:/Windows'],
+    ['trailing separator', 'C:\\Windows\\'],
+    ['stream or second colon', 'C:\\Windows:x'],
+    ['wildcard', 'C:\\Win*'],
+    ['control character', 'C:\\Win\ndows'],
+    ['relative', 'Windows'],
+    ['empty', ''],
+  ])('a SystemRoot that is not a local drive path (%s) falls back to C:\\Windows with a warning', (_l, value) => {
+    const warnings = [];
+    expect(windowsSystemRoot({ SystemRoot: value }, (m) => warnings.push(m))).toBe('C:\\Windows');
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toMatch(/SystemRoot/);
+  });
+
+  test('an unset SystemRoot falls back with a warning; SYSTEMROOT is read too', () => {
+    const warnings = [];
+    expect(windowsSystemRoot({}, (m) => warnings.push(m))).toBe('C:\\Windows');
+    expect(warnings).toHaveLength(1);
+    expect(windowsSystemRoot({ SYSTEMROOT: 'E:\\Win' }, () => {})).toBe('E:\\Win');
+  });
+
+  test('a UNC SystemRoot never reaches the helper path or its environment', () => {
+    const inv = windowsDialogInvocation('m', { SystemRoot: '\\\\attacker\\share' });
+    expect(inv.program).toBe('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe');
+    expect(inv.env.SystemRoot).toBe('C:\\Windows');
+    expect(inv.env.windir).toBe('C:\\Windows');
   });
 
   test('the script reads the prompt from the env var and prints APPROVE only for Yes', () => {
