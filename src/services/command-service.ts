@@ -1,8 +1,8 @@
 import { spawn, type ChildProcess, type SpawnOptions } from 'child_process';
 import {
   CommandSecurityLevel,
+  analyzeArguments,
   assertNoSpecialFileOperands,
-  checkArguments,
   defaultCommands,
   describeArgs,
   type CommandPolicyEntry,
@@ -454,10 +454,10 @@ export class CommandService {
 
     // Arguments are checked before execution AND before approval: a disallowed argument
     // is refused outright, never offered to a human.
-    checkArguments(entry, args);
+    const { pathCandidates } = analyzeArguments(entry, args);
     // The child runs in this exact directory; the special-file check uses the same one.
     const cwd = process.cwd();
-    this.checkSpecialFiles(entry, args, cwd);
+    this.checkSpecialFiles(entry, pathCandidates, cwd);
 
     const resolved = resolveProgram(command, this.trustedDirs);
 
@@ -504,8 +504,8 @@ export class CommandService {
     }
 
     // Approval can take minutes: check again immediately before the program starts.
-    checkArguments(entry, args);
-    this.checkSpecialFiles(entry, args, cwd);
+    const { pathCandidates } = analyzeArguments(entry, args);
+    this.checkSpecialFiles(entry, pathCandidates, cwd);
     // Last check before the program starts: an approval that outlived its call never runs.
     assertNotCancelled(command, options.signal, 'after approval');
     return runChild({
@@ -521,12 +521,17 @@ export class CommandService {
   }
 
   /**
-   * Every argument is judged, flags included, not only what checkArguments calls an
-   * operand: BSD getopt stops at the first operand, so `wc f -l` opens a file named `-l`.
+   * Judges analyzeArguments' path candidates: flags included, not only operands, since
+   * BSD getopt stops at the first operand, so `wc f -l` opens a file named `-l`. Only a
+   * value taken by a flag before the first operand (`grep -e /dev/null f`) is skipped.
    */
-  private checkSpecialFiles(entry: CommandPolicyEntry, args: readonly string[], cwd: string): void {
+  private checkSpecialFiles(
+    entry: CommandPolicyEntry,
+    candidates: readonly string[],
+    cwd: string
+  ): void {
     if (process.platform !== 'win32') {
-      assertNoSpecialFileOperands(entry, args, cwd);
+      assertNoSpecialFileOperands(entry, candidates, cwd);
     }
   }
 }

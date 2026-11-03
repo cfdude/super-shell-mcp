@@ -228,18 +228,43 @@ function checkValue(command: string, flag: string, value: string | undefined, pa
   if (!pattern.test(value)) refuse(command, `${flag} ${value}`, 'the value is not permitted');
 }
 
+/** What a permitted argument vector contains. */
+export interface ArgumentAnalysis {
+  /** The non-flag arguments, in order. */
+  operands: string[];
+  /**
+   * Every argument some implementation of the program could open as a file: all of them
+   * except a value consumed by a value-taking flag that comes before the first operand
+   * and before `--`, where every getopt agrees it is a flag's value. After the first
+   * operand BSD getopt stops, so everything there is a candidate, flags and their values
+   * included. Flags and a lone `-` are always candidates.
+   */
+  pathCandidates: string[];
+}
+
 /**
  * Check POSIX arguments the way getopt reads them. GNU tools permute, so a flag after
  * an operand is still a flag: every dash-led argument is checked until `--`.
  */
-function checkPosix(command: string, spec: ArgPolicy, args: readonly string[]): string[] {
+function checkPosix(command: string, spec: ArgPolicy, args: readonly string[]): ArgumentAnalysis {
   const valueFlags = spec.valueFlags ?? {};
   const hasValueFlag = (f: string) => Object.prototype.hasOwnProperty.call(valueFlags, f);
   const operands: string[] = [];
+  const pathCandidates: string[] = [];
   let endOfOptions = false;
+
+  /**
+   * The value at args[i], consumed by the flag before it. It is a path candidate unless
+   * every getopt reads it as a value: no operand and no `--` came before the flag.
+   */
+  const takeValue = (i: number): string | undefined => {
+    if (i < args.length && (operands.length > 0 || endOfOptions)) pathCandidates.push(args[i]);
+    return args[i];
+  };
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
+    pathCandidates.push(arg);
     if (endOfOptions || arg === '-' || !arg.startsWith('-')) {
       if (spec.refusePlusOperands && arg.startsWith('+')) {
         refuse(command, arg, "operands starting with '+' are read as options by this command");
@@ -256,7 +281,7 @@ function checkPosix(command: string, spec: ArgPolicy, args: readonly string[]): 
       const eq = arg.indexOf('=');
       const name = eq >= 0 ? arg.slice(0, eq) : arg;
       if (hasValueFlag(name)) {
-        checkValue(command, name, eq >= 0 ? arg.slice(eq + 1) : args[++i], valueFlags[name]);
+        checkValue(command, name, eq >= 0 ? arg.slice(eq + 1) : takeValue(++i), valueFlags[name]);
         continue;
       }
       refuse(command, arg, 'long options must match an allowed option exactly');
@@ -268,7 +293,7 @@ function checkPosix(command: string, spec: ArgPolicy, args: readonly string[]): 
       const flag = `-${letters[j]}`;
       if (hasValueFlag(flag)) {
         const rest = letters.slice(j + 1);
-        checkValue(command, flag, rest.length > 0 ? rest : args[++i], valueFlags[flag]);
+        checkValue(command, flag, rest.length > 0 ? rest : takeValue(++i), valueFlags[flag]);
         break;
       }
       if (!spec.flags.includes(flag)) {
@@ -276,7 +301,7 @@ function checkPosix(command: string, spec: ArgPolicy, args: readonly string[]): 
       }
     }
   }
-  return operands;
+  return { operands, pathCandidates };
 }
 
 /** Windows reserved device names, including the superscript-digit COM/LPT forms. */
@@ -351,39 +376,52 @@ function checkWindows(command: string, spec: ArgPolicy, args: readonly string[])
 }
 
 /**
- * Refuse unless every argument is permitted by the command's argument policy.
- * A command with no argument policy accepts no arguments.
- * @returns The operands (non-flag arguments), in order
+ * Refuse unless every argument is permitted by the command's argument policy, and say
+ * which arguments are operands and which could be opened as files. A command with no
+ * argument policy accepts no arguments.
  */
-export function checkArguments(entry: CommandPolicyEntry, args: readonly string[]): string[] {
+export function analyzeArguments(
+  entry: CommandPolicyEntry,
+  args: readonly string[]
+): ArgumentAnalysis {
   for (const arg of args) {
     if (arg.includes('\0')) refuse(entry.command, arg, 'arguments cannot contain NUL');
   }
   const spec = entry.args;
   if (!spec) {
     if (args.length > 0) refuse(entry.command, args[0], 'this command accepts no arguments');
-    return [];
+    return { operands: [], pathCandidates: [] };
   }
-  const operands =
+  // Windows has no special-file check; every argument is listed, to fail safe.
+  const analysis =
     spec.syntax === 'windows'
-      ? checkWindows(entry.command, spec, args)
+      ? { operands: checkWindows(entry.command, spec, args), pathCandidates: [...args] }
       : checkPosix(entry.command, spec, args);
-  if (spec.maxOperands !== 'unlimited' && operands.length > spec.maxOperands) {
+  if (spec.maxOperands !== 'unlimited' && analysis.operands.length > spec.maxOperands) {
     refuse(
       entry.command,
       args[args.length - 1],
       `at most ${spec.maxOperands} operand${spec.maxOperands === 1 ? '' : 's'} accepted`
     );
   }
-  return operands;
+  return analysis;
+}
+
+/**
+ * Refuse unless every argument is permitted by the command's argument policy.
+ * A command with no argument policy accepts no arguments.
+ * @returns The operands (non-flag arguments), in order
+ */
+export function checkArguments(entry: CommandPolicyEntry, args: readonly string[]): string[] {
+  return analyzeArguments(entry, args).operands;
 }
 
 /**
  * POSIX only. Refuse any argument that exists and is a character device, block device,
  * FIFO or socket, following links. Such a file can block forever, never end, or be a
  * terminal. A path that does not exist is left for the program to report; one that
- * cannot be checked is refused. Callers pass every argument, flags included: BSD getopt
- * stops at the first operand, so `wc f -l` opens a file named `-l`.
+ * cannot be checked is refused. Callers pass analyzeArguments' pathCandidates, which
+ * include flags: BSD getopt stops at the first operand, so `wc f -l` opens `-l`.
  *
  * The operand is stat'ed exactly as the child will open it: unnormalized, so the kernel
  * resolves `..` after following any link, relative to the child's working directory.

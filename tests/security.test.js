@@ -29,7 +29,12 @@ import {
   escapeForPrompt,
   formatApprovalMessage,
 } from '../build/approval.js';
-import { assertNoSpecialFileOperands, checkArguments, defaultCommands } from '../build/policy.js';
+import {
+  analyzeArguments,
+  assertNoSpecialFileOperands,
+  checkArguments,
+  defaultCommands,
+} from '../build/policy.js';
 import {
   CommandService,
   CommandSecurityLevel,
@@ -766,6 +771,73 @@ describe('execution', () => {
     } finally {
       process.chdir(before);
     }
+  });
+
+  describe("a flag's value is a name only where some getopt could read it as one", () => {
+    const entry = (name) => defaultCommands(PlatformType.MACOS).find((e) => e.command === name);
+    const candidates = (name, args) => analyzeArguments(entry(name), args).pathCandidates;
+
+    test('a value taken by a flag before the first operand is not a name; flags still are', () => {
+      expect(candidates('grep', ['-e', '/dev/null', 'file'])).toEqual(['-e', 'file']);
+      expect(candidates('grep', ['-ie', 'fifo', 'file'])).toEqual(['-ie', 'file']);
+      expect(candidates('grep', ['-A', '5', '-e', 'x', 'f'])).toEqual(['-A', '-e', 'f']);
+      expect(candidates('head', ['-n', '5', 'f'])).toEqual(['-n', 'f']);
+      // An attached value is part of the flag argument, which is judged as a name.
+      expect(candidates('grep', ['-efifo', 'file'])).toEqual(['-efifo', 'file']);
+    });
+
+    test('after the first operand or --, every argument is a name: BSD getopt stops there', () => {
+      expect(candidates('grep', ['pat', '-e', 'fifo'])).toEqual(['pat', '-e', 'fifo']);
+      expect(candidates('grep', ['-e', 'x', '--', 'fifo'])).toEqual(['-e', '--', 'fifo']);
+      expect(candidates('grep', ['--', '-e', 'fifo'])).toEqual(['--', '-e', 'fifo']);
+      expect(candidates('wc', ['f', '-l'])).toEqual(['f', '-l']);
+      // A lone - is an operand: what follows it is judged too.
+      expect(candidates('grep', ['-', '-e', 'fifo'])).toEqual(['-', '-e', 'fifo']);
+    });
+
+    test('analyzeArguments refuses exactly what checkArguments refuses', () => {
+      expect(() => analyzeArguments(entry('grep'), ['-r', 'x'])).toThrow(/not permitted/);
+      expect(analyzeArguments(entry('grep'), ['-e', 'x', 'f']).operands).toEqual(
+        checkArguments(entry('grep'), ['-e', 'x', 'f'])
+      );
+    });
+
+    ptest('grep -e /dev/null file passes the check, and is still approval-gated', async () => {
+      const d = tmp();
+      const f = join(d, 'file');
+      writeFileSync(f, 'see /dev/null\n');
+      const approver = recordingApprover(true);
+      const svc = new CommandService({ approver });
+      const r = await outcome(svc.executeCommand('grep', ['-e', '/dev/null', f], { timeout: 1500 }));
+      expect(r.status).toBe('resolved');
+      expect(r.value.stdout).toBe('see /dev/null\n');
+      expect(approver.calls).toHaveLength(1);
+    });
+
+    ptest('a FIFO after the first operand or after -- is still refused', async () => {
+      const d = tmp();
+      execFileSync('/usr/bin/mkfifo', [join(d, 'fifo')]);
+      execFileSync('/usr/bin/mkfifo', [join(d, '-')]);
+      writeFileSync(join(d, 'f'), 'x\n');
+      const before = process.cwd();
+      process.chdir(d);
+      try {
+        const approver = recordingApprover(true);
+        const svc = new CommandService({ approver });
+        for (const args of [
+          ['pat', '-e', 'fifo'],
+          ['-e', 'x', '--', 'fifo'],
+          ['-e', 'x', '-'],
+          ['-e', 'x', 'f', 'fifo'],
+        ]) {
+          const r = await outcome(svc.executeCommand('grep', args, { timeout: 1500 }), 3000);
+          expectRefused(r, /special file/);
+        }
+        expect(approver.calls).toHaveLength(0);
+      } finally {
+        process.chdir(before);
+      }
+    });
   });
 
   ptest('a stat error other than "no such entry" refuses instead of passing', () => {
