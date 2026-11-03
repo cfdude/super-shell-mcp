@@ -9,6 +9,7 @@ import {
   isFormElicitationCapable,
 } from '../build/approval.js';
 import { createNativeApprover } from '../build/native-approval.js';
+import { InitializeRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 
 const request = { command: 'cat', program: '/bin/cat', args: ['a.txt'], cwd: '/tmp' };
 
@@ -26,7 +27,10 @@ function fakeServer(capabilities) {
 
 describe('form elicitation capability', () => {
   test.each([
-    ['legacy empty object', { elicitation: {} }, true],
+    // Raw, as never seen in practice: the SDK rewrites `{}` to `{form: {}}` (below).
+    ['un-normalized empty object', { elicitation: {} }, false],
+    ['an unknown mode only', { elicitation: { foo: {} } }, false],
+    ['form: false', { elicitation: { form: false } }, false],
     ['form only', { elicitation: { form: {} } }, true],
     ['form and url', { elicitation: { form: {}, url: {} } }, true],
     ['url only', { elicitation: { url: {} } }, false],
@@ -37,8 +41,24 @@ describe('form elicitation capability', () => {
     expect(isFormElicitationCapable(capabilities)).toBe(expected);
   });
 
+  /** The capabilities the server stores: the initialize params as the SDK parses them. */
+  const declared = (capabilities) =>
+    InitializeRequestSchema.parse({
+      method: 'initialize',
+      params: { protocolVersion: '2025-06-18', capabilities, clientInfo: { name: 'c', version: '0' } },
+    }).params.capabilities;
+
+  test('the SDK normalizes a declared `elicitation: {}` to form mode, so it is form-capable', () => {
+    expect(declared({ elicitation: {} }).elicitation).toEqual({ form: {} });
+    expect(isFormElicitationCapable(declared({ elicitation: {} }))).toBe(true);
+  });
+
+  test('a declared `elicitation: {foo: {}}` is not normalized and is not form-capable', () => {
+    expect(declared({ elicitation: { foo: {} } }).elicitation).toEqual({ foo: {} });
+    expect(isFormElicitationCapable(declared({ elicitation: { foo: {} } }))).toBe(false);
+  });
+
   test.each([
-    ['legacy empty object', { elicitation: {} }],
     ['form only', { elicitation: { form: {} } }],
     ['form and url', { elicitation: { form: {}, url: {} } }],
   ])('a form-capable client (%s) is asked through a form', async (_label, capabilities) => {
@@ -124,7 +144,7 @@ describe('approval chain: form elicitation, else native dialog, else refuse', ()
     ];
     for (const elicitInput of answers) {
       const native = fakeNative(true);
-      const server = { getClientCapabilities: () => ({ elicitation: {} }), elicitInput };
+      const server = { getClientCapabilities: () => ({ elicitation: { form: {} } }), elicitInput };
       const lines = [];
       const approve = createApprovalChain({ server, native, log: (m) => lines.push(m) });
       const result = await approve(request).then(
@@ -188,7 +208,7 @@ describe('approval chain: cancellation', () => {
 
   test('an aborted elicitation refuses (the SDK rejects the request)', async () => {
     const server = {
-      getClientCapabilities: () => ({ elicitation: {} }),
+      getClientCapabilities: () => ({ elicitation: { form: {} } }),
       elicitInput: (_params, { signal }) =>
         new Promise((_resolve, reject) =>
           signal.addEventListener('abort', () => reject(new Error('AbortError: cancelled')))

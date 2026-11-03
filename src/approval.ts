@@ -79,18 +79,15 @@ export function formatApprovalMessage(request: ApprovalRequest): string {
 }
 
 /**
- * Whether the client can be sent a form elicitation request. The capability names its
- * modes: `elicitation.form` means form mode. An `elicitation` object naming neither
- * `form` nor `url` is the pre-mode spelling, which meant form. A client declaring only
- * `url` mode must never be sent a form.
+ * Whether the client can be sent a form elicitation request: only when its declared
+ * capability names `elicitation.form`. The SDK, parsing initialize, already rewrites the
+ * pre-mode spelling `elicitation: {}` to `{form: {}}`, so nothing else needs guessing. An
+ * `elicitation` naming only `url` or an unknown mode is never sent a form.
  */
 export function isFormElicitationCapable(
-  capabilities: { elicitation?: object } | undefined
+  capabilities: { elicitation?: { form?: unknown } } | undefined
 ): boolean {
-  const elicitation = capabilities?.elicitation;
-  if (!elicitation || typeof elicitation !== 'object') return false;
-  if ('form' in elicitation) return Boolean((elicitation as { form?: unknown }).form);
-  return !('url' in elicitation);
+  return Boolean(capabilities?.elicitation?.form);
 }
 
 /**
