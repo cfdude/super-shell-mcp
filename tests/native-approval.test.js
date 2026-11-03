@@ -5,13 +5,27 @@
  * a harmless stand-in program (/bin/sleep) through the real runner. The one real dialog
  * test lives in tests/real/ and runs only via `npm run test:real-dialog`.
  */
-import { execFileSync, spawn as nodeSpawn } from 'node:child_process';
+import { execFileSync, spawn as nodeSpawn, spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { APPROVAL_TIMEOUT_MS, PromptTooLargeError, formatApprovalMessage } from '../build/approval.js';
 import {
+  APPROVAL_BACKOFF,
+  DIALOG_SETTLE_MS,
   DIALOG_WRAP_CHARS,
   DialogTooLargeError,
   HELPER_GRACE_MS,
@@ -20,15 +34,20 @@ import {
   MAX_DIALOG_CHARS,
   MAX_DIALOG_LINES,
   PROMPT_VAR,
+  TITLE_VAR,
   WINDOWS_DIALOG_SCRIPT,
   WINDOWS_PROMPT_VAR,
   assertDialogFits,
+  createDialogLock,
   createNativeApprover,
+  defaultDialogLockDir,
+  dialogTitle,
   dialogVisualLines,
   isHelperApproval,
   macDialogInvocation,
   nativeApprovalDisabled,
   runHelper,
+  sanitizeClientName,
   windowsDialogInvocation,
 } from '../build/native-approval.js';
 import {
@@ -58,6 +77,9 @@ function fakeRunner(outcome) {
   run.calls = calls;
   return run;
 }
+
+/** No settle delay and no cross-process lock: tests that are not about them stay fast. */
+const quiet = { settleMs: 0, lock: null };
 
 const dirs = [];
 afterAll(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
@@ -109,7 +131,7 @@ describe('dialog size cap', () => {
 
   test('arguments of 31-character words, each under the argument cap, are refused together', async () => {
     const run = fakeRunner(ok(MAC_YES));
-    const approve = createNativeApprover({ platform: 'darwin', env: {}, run, verifyHelper: (i) => i.program });
+    const approve = createNativeApprover({ ...quiet, platform: 'darwin', env: {}, run, verifyHelper: (i) => i.program });
     const arg = Array(8).fill('w'.repeat(31)).join(' ');
     expect(arg.length).toBeLessThanOrEqual(MAX_DIALOG_ARG_CHARS);
     const req = { ...request, args: [arg, arg, arg, arg] };
@@ -120,7 +142,7 @@ describe('dialog size cap', () => {
 
   test('a normal approval still fits', async () => {
     const run = fakeRunner(ok(MAC_YES));
-    const approve = createNativeApprover({ platform: 'darwin', env: {}, run, verifyHelper: (i) => i.program });
+    const approve = createNativeApprover({ ...quiet, platform: 'darwin', env: {}, run, verifyHelper: (i) => i.program });
     const req = { command: 'cat', program: '/bin/cat', args: ['/Users/x/project/file.txt'], cwd: '/Users/x/project' };
     expect(() => assertDialogFits(formatApprovalMessage(req))).not.toThrow();
     await expect(approve(req)).resolves.toBe(true);
@@ -129,7 +151,7 @@ describe('dialog size cap', () => {
   test('one argument over 300 escaped characters is refused in the dialog', async () => {
     expect(MAX_DIALOG_ARG_CHARS).toBe(300);
     const run = fakeRunner(ok(MAC_YES));
-    const approve = createNativeApprover({ platform: 'darwin', env: {}, run, verifyHelper: (i) => i.program });
+    const approve = createNativeApprover({ ...quiet, platform: 'darwin', env: {}, run, verifyHelper: (i) => i.program });
     await expect(approve({ ...request, args: ['a'.repeat(300)] })).resolves.toBe(true);
     await expect(approve({ ...request, args: ['a'.repeat(301)] })).rejects.toThrow(
       /argument 1 is 301 characters as shown.*limit 300/
@@ -161,7 +183,7 @@ describe('dialog size cap', () => {
 
   test('an oversized request never reaches the helper', async () => {
     const run = fakeRunner(ok(MAC_YES));
-    const approve = createNativeApprover({ platform: 'darwin', env: {}, run, verifyHelper: (i) => i.program });
+    const approve = createNativeApprover({ ...quiet, platform: 'darwin', env: {}, run, verifyHelper: (i) => i.program });
     const many = { ...request, args: Array.from({ length: 25 }, (_, i) => `f${i}`) };
     await expect(approve(many)).rejects.toThrow(DialogTooLargeError);
     expect(run.calls).toHaveLength(0);
@@ -173,7 +195,7 @@ describe('opt-out and platform support', () => {
     'SUPER_SHELL_NATIVE_APPROVAL=%j turns the dialog off',
     (value) => {
       expect(nativeApprovalDisabled({ SUPER_SHELL_NATIVE_APPROVAL: value })).toBe(true);
-      expect(createNativeApprover({ platform: 'darwin', env: { SUPER_SHELL_NATIVE_APPROVAL: value } })).toBeNull();
+      expect(createNativeApprover({ ...quiet, platform: 'darwin', env: { SUPER_SHELL_NATIVE_APPROVAL: value } })).toBeNull();
     }
   );
 
@@ -181,7 +203,7 @@ describe('opt-out and platform support', () => {
     'SUPER_SHELL_NATIVE_APPROVAL=%j leaves the dialog on',
     (value) => {
       expect(nativeApprovalDisabled({ SUPER_SHELL_NATIVE_APPROVAL: value })).toBe(false);
-      expect(createNativeApprover({ platform: 'darwin', env: { SUPER_SHELL_NATIVE_APPROVAL: value } })).toEqual(
+      expect(createNativeApprover({ ...quiet, platform: 'darwin', env: { SUPER_SHELL_NATIVE_APPROVAL: value } })).toEqual(
         expect.any(Function)
       );
     }
@@ -190,6 +212,7 @@ describe('opt-out and platform support', () => {
   test('an unrecognized value warns once at startup and leaves the dialog on', () => {
     const lines = [];
     const approve = createNativeApprover({
+      ...quiet,
       platform: 'darwin',
       env: { SUPER_SHELL_NATIVE_APPROVAL: 'disabled' },
       log: (m) => lines.push(m),
@@ -202,19 +225,19 @@ describe('opt-out and platform support', () => {
   test('an unset, empty or recognized value logs no warning', () => {
     for (const value of [undefined, '', '  ', 'off', 'NO']) {
       const lines = [];
-      createNativeApprover({ platform: 'darwin', env: { SUPER_SHELL_NATIVE_APPROVAL: value }, log: (m) => lines.push(m) });
+      createNativeApprover({ ...quiet, platform: 'darwin', env: { SUPER_SHELL_NATIVE_APPROVAL: value }, log: (m) => lines.push(m) });
       expect(lines).toEqual([]);
     }
   });
 
   test('a dialog exists on darwin and win32, never on linux or when opted out', () => {
-    expect(createNativeApprover({ platform: 'darwin', env: {} })).toEqual(expect.any(Function));
-    expect(createNativeApprover({ platform: 'win32', env: {} })).toEqual(expect.any(Function));
-    expect(createNativeApprover({ platform: 'linux', env: {} })).toBeNull();
-    expect(createNativeApprover({ platform: 'freebsd', env: {} })).toBeNull();
+    expect(createNativeApprover({ ...quiet, platform: 'darwin', env: {} })).toEqual(expect.any(Function));
+    expect(createNativeApprover({ ...quiet, platform: 'win32', env: {} })).toEqual(expect.any(Function));
+    expect(createNativeApprover({ ...quiet, platform: 'linux', env: {} })).toBeNull();
+    expect(createNativeApprover({ ...quiet, platform: 'freebsd', env: {} })).toBeNull();
     const off = { SUPER_SHELL_NATIVE_APPROVAL: 'off' };
-    expect(createNativeApprover({ platform: 'darwin', env: off })).toBeNull();
-    expect(createNativeApprover({ platform: 'win32', env: off })).toBeNull();
+    expect(createNativeApprover({ ...quiet, platform: 'darwin', env: off })).toBeNull();
+    expect(createNativeApprover({ ...quiet, platform: 'win32', env: off })).toBeNull();
   });
 });
 
@@ -296,6 +319,7 @@ describe('Windows invocation (pure logic; Windows itself is unverified)', () => 
       windir: 'D:\\Win',
       PATH: 'D:\\Win\\System32',
       [WINDOWS_PROMPT_VAR]: hostile,
+      [TITLE_VAR]: 'super-shell-mcp approval',
     });
   });
 
@@ -353,11 +377,11 @@ describe('Windows invocation (pure logic; Windows itself is unverified)', () => 
     expect(inv.env.windir).toBe('C:\\Windows');
   });
 
-  test('the script reads the prompt from the env var and prints APPROVE only for Yes', () => {
+  test('the script reads the prompt and title from env vars and prints APPROVE only for Yes', () => {
     expect(WINDOWS_PROMPT_VAR).toBe('SUPER_SHELL_APPROVAL_PROMPT');
     expect(WINDOWS_DIALOG_SCRIPT).toContain('Add-Type -AssemblyName System.Windows.Forms');
     expect(WINDOWS_DIALOG_SCRIPT).toContain(
-      "[System.Windows.Forms.MessageBox]::Show($env:SUPER_SHELL_APPROVAL_PROMPT, 'super-shell-mcp approval', " +
+      '[System.Windows.Forms.MessageBox]::Show($env:SUPER_SHELL_APPROVAL_PROMPT, $env:SUPER_SHELL_APPROVAL_TITLE, ' +
         '[System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning, ' +
         '[System.Windows.Forms.MessageBoxDefaultButton]::Button2)'
     );
@@ -420,16 +444,16 @@ describe('native approver', () => {
 
   test('approves only on the exact approval outcome', async () => {
     const yes = fakeRunner(ok(MAC_YES));
-    await expect(createNativeApprover({ platform: 'darwin', env: {}, run: yes, verifyHelper })(request)).resolves.toBe(true);
+    await expect(createNativeApprover({ ...quiet, platform: 'darwin', env: {}, run: yes, verifyHelper })(request)).resolves.toBe(true);
     const no = fakeRunner(ok('button returned:, gave up:true'));
-    await expect(createNativeApprover({ platform: 'darwin', env: {}, run: no, verifyHelper })(request)).resolves.toBe(false);
+    await expect(createNativeApprover({ ...quiet, platform: 'darwin', env: {}, run: no, verifyHelper })(request)).resolves.toBe(false);
     const winYes = fakeRunner(ok('APPROVE'));
-    await expect(createNativeApprover({ platform: 'win32', env: {}, run: winYes, verifyHelper })(request)).resolves.toBe(true);
+    await expect(createNativeApprover({ ...quiet, platform: 'win32', env: {}, run: winYes, verifyHelper })(request)).resolves.toBe(true);
   });
 
   test('shows the formatted, escaped approval message, and kills after timeout plus grace', async () => {
     const run = fakeRunner(ok(MAC_YES));
-    const approve = createNativeApprover({ platform: 'darwin', env: {}, run, verifyHelper, timeoutMs: 4000 });
+    const approve = createNativeApprover({ ...quiet, platform: 'darwin', env: {}, run, verifyHelper, timeoutMs: 4000 });
     await approve({ ...request, args: ['a\u202eb'] });
     const [{ invocation, killAfterMs }] = run.calls;
     expect(invocation.env[PROMPT_VAR]).toContain('Approve only if you intended this exact command.');
@@ -440,7 +464,7 @@ describe('native approver', () => {
 
   test('defaults to the 10-minute approval timeout', async () => {
     const run = fakeRunner(ok(MAC_YES));
-    await createNativeApprover({ platform: 'darwin', env: {}, run, verifyHelper })(request);
+    await createNativeApprover({ ...quiet, platform: 'darwin', env: {}, run, verifyHelper })(request);
     expect(run.calls[0].invocation.args[4]).toBe(String(APPROVAL_TIMEOUT_MS / 1000));
   });
 
@@ -448,12 +472,13 @@ describe('native approver', () => {
     const run = async () => {
       throw new Error('boom');
     };
-    await expect(createNativeApprover({ platform: 'darwin', env: {}, run, verifyHelper })(request)).resolves.toBe(false);
+    await expect(createNativeApprover({ ...quiet, platform: 'darwin', env: {}, run, verifyHelper })(request)).resolves.toBe(false);
   });
 
   test('a helper that fails its trust check refuses without running', async () => {
     const run = fakeRunner(ok(MAC_YES));
     const approve = createNativeApprover({
+      ...quiet,
       platform: 'darwin',
       env: {},
       run,
@@ -467,14 +492,14 @@ describe('native approver', () => {
 
   test('the helper actually spawned is the verified path', async () => {
     const run = fakeRunner(ok(MAC_YES));
-    await createNativeApprover({ platform: 'darwin', env: {}, run, verifyHelper: () => '/real/osascript' })(request);
+    await createNativeApprover({ ...quiet, platform: 'darwin', env: {}, run, verifyHelper: () => '/real/osascript' })(request);
     expect(run.calls[0].invocation.program).toBe('/real/osascript');
   });
 
   ptest('by default the macOS helper is checked as root-controlled', async () => {
     const run = fakeRunner(ok(MAC_YES));
     // The real /usr/bin/osascript on macOS; on Linux it is missing and refuses.
-    const approve = createNativeApprover({ platform: 'darwin', env: {}, run });
+    const approve = createNativeApprover({ ...quiet, platform: 'darwin', env: {}, run });
     if (process.platform === 'darwin') {
       await expect(approve(request)).resolves.toBe(true);
       expect(run.calls[0].invocation.program).toBe(realpathSync('/usr/bin/osascript'));
@@ -490,7 +515,7 @@ describe('native approver', () => {
       new Promise((resolve) => {
         pending.push({ invocation, resolve });
       });
-    const approve = createNativeApprover({ platform: 'darwin', env: {}, run, verifyHelper });
+    const approve = createNativeApprover({ ...quiet, platform: 'darwin', env: {}, run, verifyHelper });
     const first = approve({ ...request, args: ['first'] });
     const second = approve({ ...request, args: ['second'] });
     await new Promise((r) => setTimeout(r, 20));
@@ -510,6 +535,7 @@ describe('native approver', () => {
     let n = 0;
     const run = fakeRunner(ok(MAC_YES));
     const approve = createNativeApprover({
+      ...quiet,
       platform: 'darwin',
       env: {},
       run,
@@ -519,8 +545,8 @@ describe('native approver', () => {
         return inv.program;
       },
     });
-    const first = approve(request);
-    const second = approve(request);
+    const first = approve({ ...request, args: ['first'] });
+    const second = approve({ ...request, args: ['second'] });
     await expect(first).rejects.toThrow(/first helper check fails/);
     await expect(second).resolves.toBe(true);
   });
@@ -528,7 +554,7 @@ describe('native approver', () => {
   test('logs the outcome, and never logs approval for a denial', async () => {
     const lines = [];
     const run = fakeRunner({ code: 1, signal: null, stdout: '', stderr: 'User canceled. (-128)', timedOut: false });
-    await createNativeApprover({ platform: 'darwin', env: {}, run, verifyHelper, log: (m) => lines.push(m) })(request);
+    await createNativeApprover({ ...quiet, platform: 'darwin', env: {}, run, verifyHelper, log: (m) => lines.push(m) })(request);
     expect(lines.join('\n')).toMatch(/denied/);
     expect(lines.join('\n')).not.toMatch(/\bapproved\b/);
   });
@@ -544,7 +570,7 @@ describe('native approver', () => {
       return ok(MAC_YES);
     };
     const svc = new CommandService({
-      approver: createNativeApprover({ platform: 'darwin', env: {}, run, verifyHelper }),
+      approver: createNativeApprover({ ...quiet, platform: 'darwin', env: {}, run, verifyHelper }),
     });
     await expect(svc.executeCommand('cat', [f], { timeout: 1500 })).rejects.toThrow(/special file/);
   });
@@ -572,7 +598,7 @@ describe('native approver: cancellation', () => {
 
   test('the runner gets the signal; an abort during the dialog kills it and denies', async () => {
     const run = heldRunner();
-    const approve = createNativeApprover({ platform: 'darwin', env: {}, run, verifyHelper });
+    const approve = createNativeApprover({ ...quiet, platform: 'darwin', env: {}, run, verifyHelper });
     const controller = new AbortController();
     const answer = approve(request, { signal: controller.signal });
     await new Promise((r) => setTimeout(r, 20));
@@ -586,7 +612,7 @@ describe('native approver: cancellation', () => {
   test('an Approve that arrives after the abort still denies', async () => {
     const pending = [];
     const run = () => new Promise((resolve) => pending.push(resolve));
-    const approve = createNativeApprover({ platform: 'darwin', env: {}, run, verifyHelper });
+    const approve = createNativeApprover({ ...quiet, platform: 'darwin', env: {}, run, verifyHelper });
     const controller = new AbortController();
     const answer = approve(request, { signal: controller.signal });
     await new Promise((r) => setTimeout(r, 20));
@@ -597,7 +623,7 @@ describe('native approver: cancellation', () => {
 
   test('a queued dialog cancelled before its turn is never shown, and is answered at once', async () => {
     const run = heldRunner();
-    const approve = createNativeApprover({ platform: 'darwin', env: {}, run, verifyHelper });
+    const approve = createNativeApprover({ ...quiet, platform: 'darwin', env: {}, run, verifyHelper });
     const first = approve({ ...request, args: ['first'] });
     const controller = new AbortController();
     const second = approve({ ...request, args: ['second'] }, { signal: controller.signal });
@@ -617,7 +643,7 @@ describe('native approver: cancellation', () => {
 
   test('the queue keeps working after a cancelled request', async () => {
     const run = heldRunner();
-    const approve = createNativeApprover({ platform: 'darwin', env: {}, run, verifyHelper });
+    const approve = createNativeApprover({ ...quiet, platform: 'darwin', env: {}, run, verifyHelper });
     const controller = new AbortController();
     const cancelled = approve(request, { signal: controller.signal });
     await new Promise((r) => setTimeout(r, 20));
@@ -635,6 +661,7 @@ describe('native approver: cancellation', () => {
     const run = heldRunner();
     let verified = 0;
     const approve = createNativeApprover({
+      ...quiet,
       platform: 'darwin',
       env: {},
       run,
@@ -653,7 +680,7 @@ describe('native approver: cancellation', () => {
 
   test('an oversized request is still refused with its reason, even when cancelled', async () => {
     const run = heldRunner();
-    const approve = createNativeApprover({ platform: 'darwin', env: {}, run, verifyHelper });
+    const approve = createNativeApprover({ ...quiet, platform: 'darwin', env: {}, run, verifyHelper });
     const controller = new AbortController();
     controller.abort();
     const many = { ...request, args: Array.from({ length: 25 }, (_, i) => `f${i}`) };
@@ -916,5 +943,495 @@ describe('osascript helper leaves nothing behind (no UI: delay script)', () => {
     const { outcome, pgid } = await runDelay(60000, undefined, () => stopAllChildren());
     expect(outcome.signal).toBe('SIGKILL');
     expect(groupMembers(pgid)).toEqual([]);
+  });
+});
+
+/** A fake clock, and a sleep that advances it at once unless the signal aborts first. */
+function fakeTime(start = new Date(2026, 10, 2, 14, 0, 0).getTime()) {
+  const time = { now: start, sleeps: [] };
+  time.clock = () => time.now;
+  time.sleep = async (ms, signal) => {
+    time.sleeps.push(ms);
+    if (signal?.aborted) return false;
+    time.now += ms;
+    return true;
+  };
+  return time;
+}
+
+/** A runner whose dialogs stay up until answered by hand (or aborted). */
+function manualRunner() {
+  const shown = [];
+  const run = (invocation, _killAfterMs, options) =>
+    new Promise((resolve) => {
+      const entry = { invocation, resolve };
+      options?.signal?.addEventListener('abort', () =>
+        resolve({ code: null, signal: 'SIGKILL', stdout: '', stderr: '', timedOut: false, aborted: true })
+      );
+      shown.push(entry);
+    });
+  run.shown = shown;
+  return run;
+}
+
+const tick = () => new Promise((r) => setTimeout(r, 20));
+const DENY = { code: 1, signal: null, stdout: '', stderr: 'execution error: User canceled. (-128)', timedOut: false };
+const GAVE_UP = ok('button returned:, gave up:true');
+const verify = (inv) => inv.program;
+
+describe('approval fatigue: settle delay', () => {
+  test('the default settle delay is 1500 ms', () => {
+    expect(DIALOG_SETTLE_MS).toBe(1500);
+  });
+
+  test('the next dialog waits 1500 ms after the previous one closed; the first does not wait', async () => {
+    const time = fakeTime();
+    const run = fakeRunner(ok(MAC_YES));
+    const approve = createNativeApprover({
+      platform: 'darwin', env: {}, run, verifyHelper: verify, lock: null, now: time.clock, sleep: time.sleep,
+    });
+    await approve({ ...request, args: ['one'] });
+    expect(time.sleeps).toEqual([]);
+    time.now += 400;
+    await approve({ ...request, args: ['two'] });
+    expect(time.sleeps).toEqual([1100]);
+    expect(run.calls).toHaveLength(2);
+    // Long after the last dialog closed, nothing waits.
+    time.now += 60000;
+    await approve({ ...request, args: ['three'] });
+    expect(time.sleeps).toEqual([1100]);
+  });
+
+  test('a call cancelled during the settle delay is denied and never shown', async () => {
+    const run = fakeRunner(ok(MAC_YES));
+    let release;
+    const sleep = (ms, signal) =>
+      new Promise((resolve) => {
+        release = () => resolve(true);
+        signal?.addEventListener('abort', () => resolve(false));
+      });
+    const approve = createNativeApprover({
+      platform: 'darwin', env: {}, run, verifyHelper: verify, lock: null, settleMs: 1500, sleep,
+    });
+    await approve({ ...request, args: ['one'] });
+    const controller = new AbortController();
+    const second = approve({ ...request, args: ['two'] }, { signal: controller.signal });
+    await tick();
+    expect(release).toEqual(expect.any(Function));
+    controller.abort();
+    await expect(second).resolves.toBe(false);
+    await tick();
+    expect(run.calls).toHaveLength(1);
+  });
+});
+
+describe('approval fatigue: duplicate requests', () => {
+  test('the same command, args and cwd while one is showing is refused at once, never shown', async () => {
+    const run = manualRunner();
+    const approve = createNativeApprover({ ...quiet, platform: 'darwin', env: {}, run, verifyHelper: verify });
+    const first = approve(request);
+    await tick();
+    await expect(approve({ ...request, args: [...request.args] })).rejects.toThrow(
+      /already waiting for approval or on screen/
+    );
+    await tick();
+    expect(run.shown).toHaveLength(1);
+    run.shown[0].resolve(ok(MAC_YES));
+    await expect(first).resolves.toBe(true);
+    // Once answered, the same request may be asked again.
+    const again = approve(request);
+    await tick();
+    expect(run.shown).toHaveLength(2);
+    run.shown[1].resolve(DENY);
+    await expect(again).resolves.toBe(false);
+  });
+
+  test('a duplicate of a queued request is refused too; a different one is queued', async () => {
+    const run = manualRunner();
+    const approve = createNativeApprover({ ...quiet, platform: 'darwin', env: {}, run, verifyHelper: verify });
+    const first = approve({ ...request, args: ['first'] });
+    const queued = approve({ ...request, args: ['queued'] });
+    await expect(approve({ ...request, args: ['queued'] })).rejects.toThrow(/already waiting/);
+    const otherCwd = approve({ ...request, args: ['queued'], cwd: '/var' });
+    run.shown[0].resolve(ok(MAC_YES));
+    await first;
+    await tick();
+    run.shown[1].resolve(ok(MAC_YES));
+    await expect(queued).resolves.toBe(true);
+    await tick();
+    run.shown[2].resolve(ok(MAC_YES));
+    await expect(otherCwd).resolves.toBe(true);
+  });
+
+  test('arguments are compared exactly, not joined: ["a b"] and ["a", "b"] differ', async () => {
+    const run = manualRunner();
+    const approve = createNativeApprover({ ...quiet, platform: 'darwin', env: {}, run, verifyHelper: verify });
+    const one = approve({ ...request, args: ['a b'] });
+    const two = approve({ ...request, args: ['a', 'b'] });
+    await tick();
+    run.shown[0].resolve(DENY);
+    await one;
+    await tick();
+    expect(run.shown).toHaveLength(2);
+    run.shown[1].resolve(DENY);
+    await two;
+  });
+
+  test('a cancelled request no longer counts as a duplicate', async () => {
+    const run = manualRunner();
+    const approve = createNativeApprover({ ...quiet, platform: 'darwin', env: {}, run, verifyHelper: verify });
+    const controller = new AbortController();
+    const cancelled = approve(request, { signal: controller.signal });
+    await tick();
+    controller.abort();
+    await expect(cancelled).resolves.toBe(false);
+    const again = approve(request);
+    await tick();
+    expect(run.shown).toHaveLength(2);
+    run.shown[1].resolve(ok(MAC_YES));
+    await expect(again).resolves.toBe(true);
+  });
+});
+
+describe('approval fatigue: back off after denials', () => {
+  const hhmm = (ms) => {
+    const d = new Date(Math.ceil(ms / 60000) * 60000);
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  };
+  const approverAt = (time, run, extra = {}) =>
+    createNativeApprover({
+      ...quiet, platform: 'darwin', env: {}, run, verifyHelper: verify, now: time.clock, sleep: time.sleep, ...extra,
+    });
+
+  test('the defaults: 3 denials within 5 minutes pause the dialog for 5 minutes', () => {
+    expect(APPROVAL_BACKOFF).toEqual({ maxDenials: 3, windowMs: 5 * 60 * 1000, durationMs: 5 * 60 * 1000 });
+  });
+
+  test('after 3 denials or timeouts, the next request is refused without a dialog, until the pause ends', async () => {
+    const time = fakeTime();
+    const answers = [DENY, GAVE_UP, { ...ok(''), timedOut: true }];
+    const run = fakeRunner(() => answers.shift() ?? ok(MAC_YES));
+    const lines = [];
+    const approve = approverAt(time, run, { log: (m) => lines.push(m) });
+    for (const arg of ['a', 'b', 'c']) {
+      await expect(approve({ ...request, args: [arg] })).resolves.toBe(false);
+      time.now += 30000;
+    }
+    const until = time.now - 30000 + 5 * 60 * 1000;
+    await expect(approve({ ...request, args: ['d'] })).rejects.toThrow(
+      new RegExp(`too many denied approvals; try again after ${hhmm(until)}`)
+    );
+    expect(run.calls).toHaveLength(3);
+    expect(lines.join('\n')).toMatch(/paused/);
+    // Still paused a moment before the end, open again after it.
+    time.now = until - 1;
+    await expect(approve({ ...request, args: ['e'] })).rejects.toThrow(/too many denied approvals/);
+    time.now = until;
+    await expect(approve({ ...request, args: ['f'] })).resolves.toBe(true);
+    expect(run.calls).toHaveLength(4);
+  });
+
+  test('the HH:MM is rounded up, so the pause has really ended by then', async () => {
+    const time = fakeTime(new Date(2026, 10, 2, 9, 3, 20).getTime());
+    const run = fakeRunner(DENY);
+    const approve = approverAt(time, run);
+    for (const arg of ['a', 'b', 'c']) await approve({ ...request, args: [arg] });
+    // 09:03:20 + 5 minutes is 09:08:20: try again after 09:09.
+    await expect(approve({ ...request, args: ['d'] })).rejects.toThrow(/try again after 09:09/);
+  });
+
+  test('denials spread over more than 5 minutes do not pause the dialog', async () => {
+    const time = fakeTime();
+    const run = fakeRunner(DENY);
+    const approve = approverAt(time, run);
+    for (const arg of ['a', 'b', 'c', 'd']) {
+      await expect(approve({ ...request, args: [arg] })).resolves.toBe(false);
+      time.now += 2.6 * 60 * 1000;
+    }
+    expect(run.calls).toHaveLength(4);
+  });
+
+  test('approvals, cancelled calls and helper failures do not count as denials', async () => {
+    const time = fakeTime();
+    const outcomes = [
+      ok(MAC_YES),
+      { ...DENY, aborted: true },
+      { ...DENY, error: 'spawn EACCES' },
+      ok(MAC_YES),
+      DENY,
+      DENY,
+      ok(MAC_YES),
+    ];
+    const run = fakeRunner(() => outcomes.shift());
+    const approve = approverAt(time, run);
+    const results = [];
+    for (let i = 0; i < 7; i++) results.push(await approve({ ...request, args: [`x${i}`] }));
+    expect(results).toEqual([true, false, false, true, false, false, true]);
+  });
+
+  test('a request queued behind the third denial is refused when its turn comes, never shown', async () => {
+    const time = fakeTime();
+    const run = manualRunner();
+    const approve = approverAt(time, run);
+    const asks = ['a', 'b', 'c', 'd'].map((arg) =>
+      approve({ ...request, args: [arg] }).then(
+        (v) => v,
+        (e) => e
+      )
+    );
+    for (let i = 0; i < 3; i++) {
+      await tick();
+      run.shown[i].resolve(DENY);
+    }
+    const results = await Promise.all(asks);
+    expect(results.slice(0, 3)).toEqual([false, false, false]);
+    expect(results[3]).toBeInstanceOf(Error);
+    expect(results[3].message).toMatch(/too many denied approvals/);
+    expect(run.shown).toHaveLength(3);
+  });
+
+  test('the limits are injectable', async () => {
+    const time = fakeTime();
+    const run = fakeRunner(DENY);
+    const approve = approverAt(time, run, { backoff: { maxDenials: 1, windowMs: 1000, durationMs: 2000 } });
+    await approve({ ...request, args: ['a'] });
+    await expect(approve({ ...request, args: ['b'] })).rejects.toThrow(/too many denied/);
+    time.now += 2000;
+    await expect(approve({ ...request, args: ['c'] })).resolves.toBe(false);
+  });
+});
+
+describe('dialog title: client name and sequence number', () => {
+  test.each([
+    ['Claude Desktop', 'Claude Desktop'],
+    ['  padded  ', 'padded'],
+    ['quo"te\'s\\back', 'quotesback'],
+    ['caf\u00e9 \u202eevil\u200b', 'caf evil'],
+    ['line\nbreak\ttab', 'linebreaktab'],
+    ['x'.repeat(100), 'x'.repeat(40)],
+    ['', ''],
+    [undefined, ''],
+    [42, ''],
+  ])('sanitizeClientName(%j) is %j', (name, expected) => {
+    expect(sanitizeClientName(name)).toBe(expected);
+  });
+
+  test('the title carries the sequence number and the client, or says the client is unknown', () => {
+    expect(dialogTitle(3, 'Claude Desktop')).toBe('super-shell-mcp approval #3 - Claude Desktop');
+    expect(dialogTitle(1, undefined)).toBe('super-shell-mcp approval #1 - unknown client');
+    expect(dialogTitle(1, '"\u202e"')).toBe('super-shell-mcp approval #1 - unknown client');
+    expect(dialogTitle(7, 'a"b')).toMatch(/^[\x20-\x7e]+$/);
+  });
+
+  test('macOS: the title is argv item 1; the client name is read for each dialog; the number counts up', async () => {
+    let name = undefined;
+    const run = fakeRunner(ok(MAC_YES));
+    const approve = createNativeApprover({
+      ...quiet, platform: 'darwin', env: {}, run, verifyHelper: verify, clientName: () => name,
+    });
+    await approve({ ...request, args: ['one'] });
+    name = 'Claude "Desktop"';
+    await approve({ ...request, args: ['two'] });
+    expect(run.calls.map((c) => c.invocation.args[3])).toEqual([
+      'super-shell-mcp approval #1 - unknown client',
+      'super-shell-mcp approval #2 - Claude Desktop',
+    ]);
+    expect(run.calls[1].invocation.args[1]).toBe(MAC_DIALOG_SCRIPT);
+  });
+
+  test('Windows: the title is in its own env var, read by the constant script', async () => {
+    expect(TITLE_VAR).toBe('SUPER_SHELL_APPROVAL_TITLE');
+    expect(WINDOWS_DIALOG_SCRIPT).toContain(`$env:${TITLE_VAR}`);
+    expect(WINDOWS_DIALOG_SCRIPT).not.toContain("'super-shell-mcp approval'");
+    const run = fakeRunner(ok('APPROVE'));
+    const approve = createNativeApprover({
+      ...quiet, platform: 'win32', env: {}, run, verifyHelper: verify, clientName: () => "x'); calc; ('",
+    });
+    await approve(request);
+    const { invocation } = run.calls[0];
+    expect(invocation.env[TITLE_VAR]).toBe('super-shell-mcp approval #1 - x); calc; (');
+    expect(Buffer.from(invocation.args.at(-1), 'base64').toString('utf16le')).toBe(WINDOWS_DIALOG_SCRIPT);
+  });
+});
+
+describe('cross-process dialog lock', () => {
+  const lockDir = () => {
+    const d = realpathSync(mkdtempSync(join(tmpdir(), 'ssm-lock-')));
+    dirs.push(d);
+    return join(d, 'locks');
+  };
+  const LOCK_FILE = 'dialog.lock';
+  const lockAt = (dir, extra = {}) => createDialogLock({ dir, pollMs: 5, ...extra });
+  const deadPid = () => {
+    const child = spawnSync(process.execPath, ['-e', '0']);
+    return child.pid;
+  };
+
+  test('the default directory is per user, under the temp directory', () => {
+    const dir = defaultDialogLockDir();
+    expect(dir.startsWith(tmpdir())).toBe(true);
+    if (POSIX) expect(dir).toBe(join(tmpdir(), `super-shell-mcp-${process.getuid()}`));
+  });
+
+  ptest('acquire creates a 0700 directory and an exclusive 0600 file holding the pid; release removes it', async () => {
+    const dir = lockDir();
+    const lock = lockAt(dir, { pid: 4242, isAlive: () => true });
+    const handle = await lock.acquire({ timeoutMs: 1000 });
+    expect(handle.waited).toBe(false);
+    expect(statSync(dir).mode & 0o777).toBe(0o700);
+    const file = join(dir, LOCK_FILE);
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    expect(readFileSync(file, 'utf8')).toBe('4242');
+    handle.release();
+    expect(existsSync(file)).toBe(false);
+  });
+
+  test('a second process waits while the first holds the lock, then gets it', async () => {
+    const dir = lockDir();
+    const first = await lockAt(dir, { pid: 1001, isAlive: () => true }).acquire({ timeoutMs: 1000 });
+    let got;
+    const second = lockAt(dir, { pid: 1002, isAlive: () => true })
+      .acquire({ timeoutMs: 5000 })
+      .then((h) => (got = h));
+    await tick();
+    expect(got).toBeUndefined();
+    first.release();
+    await second;
+    expect(got.waited).toBe(true);
+    expect(readFileSync(join(dir, LOCK_FILE), 'utf8')).toBe('1002');
+    got.release();
+  });
+
+  test('a lock held by a pid that is no longer alive is stale and taken over', async () => {
+    const dir = lockDir();
+    mkdirSync(dir, { mode: 0o700 });
+    const dead = deadPid();
+    writeFileSync(join(dir, LOCK_FILE), String(dead), { mode: 0o600 });
+    const handle = await lockAt(dir, { pid: 2002 }).acquire({ timeoutMs: 1000 });
+    expect(readFileSync(join(dir, LOCK_FILE), 'utf8')).toBe('2002');
+    handle.release();
+  });
+
+  test('an unreadable pid is held while fresh, stale once a few seconds old', async () => {
+    const dir = lockDir();
+    mkdirSync(dir, { mode: 0o700 });
+    const file = join(dir, LOCK_FILE);
+    writeFileSync(file, '', { mode: 0o600 });
+    await expect(lockAt(dir, { pid: 3003 }).acquire({ timeoutMs: 50 })).rejects.toThrow(
+      /another super-shell-mcp approval dialog/
+    );
+    const old = new Date(Date.now() - 60000);
+    utimesSync(file, old, old);
+    const handle = await lockAt(dir, { pid: 3003 }).acquire({ timeoutMs: 1000 });
+    expect(readFileSync(file, 'utf8')).toBe('3003');
+    handle.release();
+  });
+
+  test('waiting is bounded by the timeout, and abortable', async () => {
+    const dir = lockDir();
+    const held = await lockAt(dir, { pid: 1, isAlive: () => true }).acquire({ timeoutMs: 1000 });
+    const other = lockAt(dir, { pid: 2, isAlive: () => true });
+    await expect(other.acquire({ timeoutMs: 40 })).rejects.toThrow(/another super-shell-mcp approval dialog/);
+    const controller = new AbortController();
+    const waiting = other.acquire({ timeoutMs: 60000, signal: controller.signal });
+    await tick();
+    controller.abort();
+    await expect(waiting).resolves.toBeNull();
+    held.release();
+  });
+
+  test('release never removes a lock another process now holds', async () => {
+    const dir = lockDir();
+    const handle = await lockAt(dir, { pid: 5005, isAlive: () => true }).acquire({ timeoutMs: 1000 });
+    const file = join(dir, LOCK_FILE);
+    rmSync(file);
+    writeFileSync(file, '6006', { mode: 0o600 });
+    handle.release();
+    expect(readFileSync(file, 'utf8')).toBe('6006');
+  });
+
+  ptest('a lock directory that is a symlink, not ours, or writable by others is refused', async () => {
+    const base = lockDir();
+    mkdirSync(base, { mode: 0o700 });
+    const real = join(base, 'real');
+    mkdirSync(real, { mode: 0o700 });
+    const link = join(base, 'link');
+    symlinkSync(real, link);
+    await expect(lockAt(link).acquire({ timeoutMs: 100 })).rejects.toThrow(/symbolic link|not a directory/);
+
+    await expect(
+      lockAt(real, { getuid: () => process.getuid() + 1 }).acquire({ timeoutMs: 100 })
+    ).rejects.toThrow(/not owned by the current user/);
+
+    const open = join(base, 'open');
+    mkdirSync(open);
+    chmodSync(open, 0o777);
+    await expect(lockAt(open).acquire({ timeoutMs: 100 })).rejects.toThrow(/writable by other users/);
+  });
+
+  test('a lock file that is not a regular file is refused, not followed', async () => {
+    const dir = lockDir();
+    mkdirSync(dir, { mode: 0o700 });
+    symlinkSync('/etc/hosts', join(dir, LOCK_FILE));
+    await expect(lockAt(dir, { pid: 7 }).acquire({ timeoutMs: 100 })).rejects.toThrow(/not a regular file/);
+  });
+
+  test('on Windows the ownership check is skipped', async () => {
+    const dir = lockDir();
+    const lock = lockAt(dir, { platform: 'win32', getuid: () => -1, pid: 8008, isAlive: () => true });
+    const handle = await lock.acquire({ timeoutMs: 1000 });
+    expect(readFileSync(join(dir, LOCK_FILE), 'utf8')).toBe('8008');
+    handle.release();
+  });
+
+  test('two approvers sharing the lock never show at once; the second settles before showing', async () => {
+    const dir = lockDir();
+    const runA = manualRunner();
+    const runB = manualRunner();
+    const sleeps = [];
+    const sleep = async (ms) => (sleeps.push(ms), true);
+    const make = (run, pid) =>
+      createNativeApprover({
+        platform: 'darwin', env: {}, run, verifyHelper: verify, sleep,
+        lock: createDialogLock({ dir, pollMs: 5, pid, isAlive: () => true, sleep: (ms) => new Promise((r) => setTimeout(() => r(true), ms)) }),
+      });
+    const a = make(runA, 9001)(request);
+    await tick();
+    const b = make(runB, 9002)(request);
+    await tick();
+    expect(runA.shown).toHaveLength(1);
+    expect(runB.shown).toHaveLength(0);
+    runA.shown[0].resolve(ok(MAC_YES));
+    await expect(a).resolves.toBe(true);
+    await tick();
+    expect(runB.shown).toHaveLength(1);
+    expect(sleeps).toEqual([1500]);
+    runB.shown[0].resolve(DENY);
+    await expect(b).resolves.toBe(false);
+    expect(existsSync(join(dir, LOCK_FILE))).toBe(false);
+  });
+
+  test('the lock is released when the helper fails or the call is cancelled', async () => {
+    const dir = lockDir();
+    const lock = createDialogLock({ dir, pollMs: 5, pid: 9100, isAlive: () => true });
+    const failing = createNativeApprover({
+      platform: 'darwin', env: {}, settleMs: 0, lock, verifyHelper: verify,
+      run: async () => {
+        throw new Error('boom');
+      },
+    });
+    await expect(failing(request)).resolves.toBe(false);
+    expect(existsSync(join(dir, LOCK_FILE))).toBe(false);
+
+    const run = manualRunner();
+    const held = createNativeApprover({ platform: 'darwin', env: {}, settleMs: 0, lock, run, verifyHelper: verify });
+    const controller = new AbortController();
+    const answer = held({ ...request, args: ['c'] }, { signal: controller.signal });
+    await tick();
+    expect(existsSync(join(dir, LOCK_FILE))).toBe(true);
+    controller.abort();
+    await expect(answer).resolves.toBe(false);
+    await tick();
+    expect(existsSync(join(dir, LOCK_FILE))).toBe(false);
   });
 });

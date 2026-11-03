@@ -59,7 +59,11 @@ class SuperShellMcpServer {
     );
 
     const log = (message: string) => logger.info(message);
-    const native = createNativeApprover({ log });
+    // The client's name is read per dialog: it is known only after initialize.
+    const native = createNativeApprover({
+      log,
+      clientName: () => this.server.getClientVersion()?.name,
+    });
     logger.info(
       native
         ? `Approval: MCP form elicitation, else a native dialog (${process.platform})`

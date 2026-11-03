@@ -8,7 +8,19 @@
  * started from a fixed absolute path, never from PATH.
  */
 import { spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from 'child_process';
-import { realpathSync, statSync } from 'fs';
+import {
+  closeSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  unlinkSync,
+  writeSync,
+} from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import {
   APPROVAL_TIMEOUT_MS,
@@ -79,16 +91,20 @@ export const MAC_DIALOG_SCRIPT = [
 /** What osascript prints, and the only thing it may print, when Approve was clicked. */
 const MAC_APPROVED = 'button returned:Approve, gave up:false';
 
+/** Environment variable carrying the dialog title to the Windows script. */
+export const TITLE_VAR = 'SUPER_SHELL_APPROVAL_TITLE';
+
 /**
- * PowerShell run on Windows. Constant: the message is read from WINDOWS_PROMPT_VAR. The
- * second button (No) is the default. Prints APPROVE only when Yes was clicked.
+ * PowerShell run on Windows. Constant: the message is read from PROMPT_VAR and the title
+ * from TITLE_VAR. The second button (No) is the default. Prints APPROVE only when Yes
+ * was clicked.
  * UNVERIFIED: this has not been run on Windows; see SECURITY.md.
  */
 export const WINDOWS_DIALOG_SCRIPT = [
   "$ErrorActionPreference = 'Stop'",
   'Add-Type -AssemblyName System.Windows.Forms',
   '$answer = [System.Windows.Forms.MessageBox]::Show(' +
-    `$env:${WINDOWS_PROMPT_VAR}, '${DIALOG_TITLE}', ` +
+    `$env:${PROMPT_VAR}, $env:${TITLE_VAR}, ` +
     '[System.Windows.Forms.MessageBoxButtons]::YesNo, ' +
     '[System.Windows.Forms.MessageBoxIcon]::Warning, ' +
     '[System.Windows.Forms.MessageBoxDefaultButton]::Button2)',
@@ -218,10 +234,11 @@ export function macDialogInvocation(
   };
 }
 
-/** Windows PowerShell with the constant script encoded; the message is in an env var. */
+/** Windows PowerShell with the constant script encoded; the message and title are in env vars. */
 export function windowsDialogInvocation(
   message: string,
-  parentEnv: Record<string, string | undefined> = process.env
+  parentEnv: Record<string, string | undefined> = process.env,
+  title: string = DIALOG_TITLE
 ): HelperInvocation {
   const root = windowsSystemRoot(parentEnv);
   const system32 = path.win32.join(root, 'System32');
@@ -234,9 +251,38 @@ export function windowsDialogInvocation(
       '-EncodedCommand',
       Buffer.from(WINDOWS_DIALOG_SCRIPT, 'utf16le').toString('base64'),
     ],
-    env: { ...buildChildEnv([system32], 'win32', parentEnv), [WINDOWS_PROMPT_VAR]: message },
+    env: {
+      ...buildChildEnv([system32], 'win32', parentEnv),
+      [PROMPT_VAR]: message,
+      [TITLE_VAR]: title,
+    },
     platform: 'win32',
   };
+}
+
+/** Longest client name shown in a dialog title. */
+const MAX_CLIENT_NAME = 40;
+
+/**
+ * A client's self-reported name, made safe for a dialog title: printable ASCII only,
+ * without quotes or backslashes, trimmed, at most 40 characters. Anything else is ''.
+ */
+export function sanitizeClientName(name: unknown): string {
+  if (typeof name !== 'string') return '';
+  return name
+    .replace(/[^\x20-\x7e]|["'\\]/g, '')
+    .trim()
+    .slice(0, MAX_CLIENT_NAME)
+    .trim();
+}
+
+/**
+ * The dialog title: which client asked, and this server's sequence number for the
+ * dialog, so dialogs from several servers or clients can be told apart. The name is the
+ * client's own claim, shown as a hint, never as proof.
+ */
+export function dialogTitle(sequence: number, clientName: unknown): string {
+  return `${DIALOG_TITLE} #${sequence} - ${sanitizeClientName(clientName) || 'unknown client'}`;
 }
 
 /**
@@ -391,6 +437,257 @@ function defaultVerifyHelper(invocation: HelperInvocation): string {
   return assertTrustedPosixExecutable(invocation.program, path.dirname(invocation.program));
 }
 
+/** After any dialog closes, how long before the next one may appear. */
+export const DIALOG_SETTLE_MS = 1500;
+
+/** Denials (or unanswered dialogs) within `windowMs` that pause the dialog for `durationMs`. */
+export interface ApprovalBackoff {
+  maxDenials: number;
+  windowMs: number;
+  durationMs: number;
+}
+
+export const APPROVAL_BACKOFF: Readonly<ApprovalBackoff> = Object.freeze({
+  maxDenials: 3,
+  windowMs: 5 * 60 * 1000,
+  durationMs: 5 * 60 * 1000,
+});
+
+/** Sleep `ms`; resolves false at once if `signal` aborts first. */
+export type Sleep = (ms: number, signal?: AbortSignal) => Promise<boolean>;
+
+const defaultSleep: Sleep = (ms, signal) =>
+  new Promise((resolve) => {
+    if (signal?.aborted) return resolve(false);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve(true);
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+
+/** Refuses a request while native approval is paused after repeated denials. */
+export class ApprovalBackoffError extends Error {}
+
+/** Refuses a request identical to one already waiting or on screen. */
+export class DuplicateApprovalError extends Error {}
+
+/** Refuses when the lock directory or file cannot be trusted, or another dialog stays up too long. */
+export class DialogLockError extends Error {}
+
+/** A held lock. `waited` is true when another process held it first. */
+export interface DialogLockHandle {
+  waited: boolean;
+  release(): void;
+}
+
+/** One super-shell approval dialog per user on screen at a time, across processes. */
+export interface DialogLock {
+  /**
+   * Wait for the lock, polling. Resolves null when `signal` aborts first.
+   * @throws DialogLockError when the lock cannot be trusted, or still held after timeoutMs
+   */
+  acquire(options: { signal?: AbortSignal; timeoutMs: number }): Promise<DialogLockHandle | null>;
+}
+
+export interface DialogLockOptions {
+  /** Directory holding the lock (default: defaultDialogLockDir()). */
+  dir?: string;
+  /** How often to look again while another process holds it (default: 250 ms). */
+  pollMs?: number;
+  /** pid written into the lock (default: this process). */
+  pid?: number;
+  /** Whether a pid is alive (default: process.kill(pid, 0), false only on ESRCH). */
+  isAlive?: (pid: number) => boolean;
+  /** Current uid (default: process.getuid); not checked on Windows. */
+  getuid?: () => number;
+  platform?: string;
+  now?: () => number;
+  sleep?: Sleep;
+}
+
+const LOCK_FILE = 'dialog.lock';
+/** A lock file whose pid cannot be read yet is held for this long before it counts as stale. */
+const UNREADABLE_LOCK_STALE_MS = 5000;
+
+/** The per-user lock directory under the temp directory. */
+export function defaultDialogLockDir(platform: string = process.platform): string {
+  const who =
+    platform === 'win32' || typeof process.getuid !== 'function'
+      ? os.userInfo().username.replace(/[^A-Za-z0-9_.-]/g, '_')
+      : String(process.getuid());
+  return path.join(os.tmpdir(), `super-shell-mcp-${who}`);
+}
+
+function defaultIsAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as { code?: string }).code !== 'ESRCH';
+  }
+}
+
+/** Lock files still held by this process, released if it exits without releasing them. */
+const heldLocks = new Map<string, number>();
+let lockExitHookInstalled = false;
+
+function releaseFile(file: string, pid: number, ino: number): void {
+  heldLocks.delete(file);
+  try {
+    const st = lstatSync(file);
+    if (st.isFile() && st.ino === ino && readFileSync(file, 'utf8') === String(pid)) {
+      unlinkSync(file);
+    }
+  } catch {
+    /* already gone */
+  }
+}
+
+/**
+ * An O_EXCL lock file in a per-user directory under the temp directory. The directory is
+ * created 0700 and must be a real directory (not a symbolic link), owned by this user
+ * (except on Windows), and not writable by others. The file is created exclusively, mode
+ * 0600, and holds the holder's pid; it is stale once that pid is gone (ESRCH). A stale
+ * file is re-read just before it is removed, and removed only if unchanged, which
+ * narrows (but cannot close) the window in which two waiters both remove it.
+ */
+export function createDialogLock(options: DialogLockOptions = {}): DialogLock {
+  const platform = options.platform ?? process.platform;
+  const dir = options.dir ?? defaultDialogLockDir(platform);
+  const file = path.join(dir, LOCK_FILE);
+  const pollMs = options.pollMs ?? 250;
+  const pid = options.pid ?? process.pid;
+  const isAlive = options.isAlive ?? defaultIsAlive;
+  const getuid = options.getuid ?? (() => (process.getuid ? process.getuid() : -1));
+  const now = options.now ?? Date.now;
+  const sleep = options.sleep ?? defaultSleep;
+
+  const refuse = (why: string): never => {
+    throw new DialogLockError(`Refusing approval: the dialog lock ${why}.`);
+  };
+
+  const checkDir = () => {
+    try {
+      mkdirSync(dir, { mode: 0o700 });
+    } catch (error) {
+      if ((error as { code?: string }).code !== 'EEXIST') {
+        refuse(`directory ${dir} could not be created (${(error as Error).message})`);
+      }
+    }
+    const st = lstatSync(dir);
+    if (st.isSymbolicLink()) refuse(`directory ${dir} is a symbolic link`);
+    if (!st.isDirectory()) refuse(`directory ${dir} is not a directory`);
+    if (platform !== 'win32') {
+      if (st.uid !== getuid()) refuse(`directory ${dir} is not owned by the current user`);
+      if (st.mode & 0o022) refuse(`directory ${dir} is writable by other users`);
+    }
+  };
+
+  /** Create the lock file exclusively. Its inode on success, null if it already exists. */
+  const tryCreate = (): number | null => {
+    let fd: number;
+    try {
+      fd = openSync(file, 'wx', 0o600);
+    } catch (error) {
+      if ((error as { code?: string }).code === 'EEXIST') return null;
+      return refuse(`file ${file} could not be created (${(error as Error).message})`);
+    }
+    try {
+      writeSync(fd, String(pid));
+      return fstatSync(fd).ino;
+    } finally {
+      closeSync(fd);
+    }
+  };
+
+  /** Who holds the lock: null if the file vanished meanwhile. */
+  const readHolder = (): { pid: number | null; ino: number; mtimeMs: number; raw: string } | null => {
+    let st;
+    try {
+      st = lstatSync(file);
+    } catch {
+      return null;
+    }
+    if (!st.isFile()) refuse(`file ${file} is not a regular file`);
+    let raw: string;
+    try {
+      raw = readFileSync(file, 'utf8');
+    } catch {
+      return null;
+    }
+    const holder = /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : null;
+    return { pid: holder, ino: st.ino, mtimeMs: st.mtimeMs, raw };
+  };
+
+  const isStale = (holder: { pid: number | null; mtimeMs: number }) =>
+    holder.pid === null
+      ? Date.now() - holder.mtimeMs > UNREADABLE_LOCK_STALE_MS
+      : holder.pid !== pid && !isAlive(holder.pid);
+
+  return {
+    async acquire({ signal, timeoutMs }) {
+      const deadline = now() + timeoutMs;
+      let waited = false;
+      for (;;) {
+        if (signal?.aborted) return null;
+        checkDir();
+        const ino = tryCreate();
+        if (ino !== null) {
+          heldLocks.set(file, pid);
+          if (!lockExitHookInstalled) {
+            lockExitHookInstalled = true;
+            process.on('exit', () => {
+              for (const [f, p] of heldLocks) {
+                try {
+                  if (readFileSync(f, 'utf8') === String(p)) unlinkSync(f);
+                } catch {
+                  /* already gone */
+                }
+              }
+            });
+          }
+          let released = false;
+          return {
+            waited,
+            release: () => {
+              if (released) return;
+              released = true;
+              releaseFile(file, pid, ino);
+            },
+          };
+        }
+        const holder = readHolder();
+        if (holder && isStale(holder)) {
+          const again = readHolder();
+          if (again && again.ino === holder.ino && again.raw === holder.raw) {
+            try {
+              unlinkSync(file);
+            } catch {
+              /* someone else removed it */
+            }
+          }
+          continue;
+        }
+        if (holder === null) continue;
+        waited = true;
+        const left = deadline - now();
+        if (left <= 0) {
+          throw new DialogLockError(
+            `Refusing approval: another super-shell-mcp approval dialog (pid ${holder.pid ?? 'unknown'}) ` +
+              `has held the screen for over ${Math.round(timeoutMs / 1000)} seconds.`
+          );
+        }
+        if (!(await sleep(Math.min(pollMs, left), signal))) return null;
+      }
+    },
+  };
+}
+
 export interface NativeApproverOptions {
   /** Platform whose dialog to use (default: this one). */
   platform?: string;
@@ -410,15 +707,36 @@ export interface NativeApproverOptions {
   /** Checks the helper and returns the path to start (default: root-ownership checks). */
   verifyHelper?: (invocation: HelperInvocation) => string;
   log?: (message: string) => void;
+  /** The client's self-reported name, read for each dialog's title. */
+  clientName?: () => string | undefined;
+  /** Wait after a dialog closes before the next appears (default: DIALOG_SETTLE_MS). */
+  settleMs?: number;
+  /** Denials that pause the dialog, and for how long (default: APPROVAL_BACKOFF). */
+  backoff?: ApprovalBackoff;
+  /** Cross-process lock (default: createDialogLock()); null for none, in tests. */
+  lock?: DialogLock | null;
+  now?: () => number;
+  sleep?: Sleep;
+}
+
+/** Local HH:MM of `ms`, rounded up to the next minute, so the time has passed by then. */
+function clockTime(ms: number): string {
+  const d = new Date(Math.ceil(ms / 60000) * 60000);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
 /**
  * An approver that asks through a native dialog, or null when this platform has none
  * (anything but macOS and Windows) or SUPER_SHELL_NATIVE_APPROVAL is off, 0, false or no.
  *
- * Resolves true only on an explicit Approve. Dialogs are shown one at a time; each
- * request's timeout starts when its dialog is shown. An oversized message or a helper
- * that fails its trust check rejects, which refuses the command with that reason.
+ * Resolves true only on an explicit Approve. Dialogs are shown one at a time, and only one
+ * super-shell dialog per user across processes (a lock file); each request's timeout
+ * starts when its dialog is shown. Against approval fatigue: after a dialog closes, the
+ * next waits DIALOG_SETTLE_MS (also after waiting for another process's dialog); a
+ * request identical to one waiting or on screen is refused; and after 3 dialogs denied
+ * or left unanswered within 5 minutes, native approval is refused for 5 minutes. An
+ * oversized message or a helper that fails its trust check rejects, which refuses the
+ * command with that reason.
  *
  * When the request's signal aborts (the client cancelled or timed out the call), the
  * answer is deny at once: a dialog on screen is killed, and one still queued is dropped
@@ -440,28 +758,89 @@ export function createNativeApprover(options: NativeApproverOptions = {}): Appro
     ((invocation, killAfterMs, { signal }) =>
       runHelper(invocation, killAfterMs, defaultDeps, signal));
   const verifyHelper = options.verifyHelper ?? defaultVerifyHelper;
+  const clientName = options.clientName ?? (() => undefined);
+  const settleMs = options.settleMs ?? DIALOG_SETTLE_MS;
+  const backoff = options.backoff ?? APPROVAL_BACKOFF;
+  const lock = options.lock === undefined ? createDialogLock({ platform }) : options.lock;
+  const now = options.now ?? Date.now;
+  const sleep = options.sleep ?? defaultSleep;
+
+  let sequence = 0;
+  let lastClosedAt: number | undefined;
+  let denials: number[] = [];
+  let pausedUntil = 0;
+  const inFlight = new Set<string>();
+
+  const assertNotPaused = () => {
+    if (now() < pausedUntil) {
+      throw new ApprovalBackoffError(
+        `too many denied approvals; try again after ${clockTime(pausedUntil)}. ` +
+          `${backoff.maxDenials} approval dialogs were denied or left unanswered within ` +
+          `${Math.round(backoff.windowMs / 60000)} minutes, so the approval dialog is paused.`
+      );
+    }
+  };
+
+  const recordDenial = () => {
+    const t = now();
+    denials = denials.filter((d) => t - d < backoff.windowMs);
+    denials.push(t);
+    if (denials.length >= backoff.maxDenials) {
+      pausedUntil = t + backoff.durationMs;
+      denials = [];
+      log(`native dialog: paused until ${clockTime(pausedUntil)} after repeated denials`);
+    }
+  };
+
+  const invocationFor = (message: string, title: string) =>
+    platform === 'darwin'
+      ? macDialogInvocation(message, timeoutMs, env, title)
+      : windowsDialogInvocation(message, env, title);
 
   const ask = async (message: string, signal?: AbortSignal): Promise<boolean> => {
-    // Checked when this request's turn comes: a cancelled request is never shown.
+    // Checked when this request's turn comes: a cancelled request is never shown, and one
+    // queued behind the denial that started a pause is refused.
     if (signal?.aborted) {
       log('native dialog: denied (call cancelled before the dialog was shown)');
       return false;
     }
-    const invocation =
-      platform === 'darwin'
-        ? macDialogInvocation(message, timeoutMs, env)
-        : windowsDialogInvocation(message, env);
-    invocation.program = verifyHelper(invocation);
+    assertNotPaused();
+    const program = verifyHelper(invocationFor(message, DIALOG_TITLE));
     const killAfterMs = platform === 'darwin' ? timeoutMs + HELPER_GRACE_MS : timeoutMs;
+    const cancelled = () => {
+      log('native dialog: denied (call cancelled before the dialog was shown)');
+      return false;
+    };
 
+    // Settle: a click or keypress meant for the previous dialog must not land on this one.
+    if (lastClosedAt !== undefined && settleMs > 0) {
+      const wait = lastClosedAt + settleMs - now();
+      if (wait > 0 && !(await sleep(wait, signal))) return cancelled();
+    }
+    const handle = lock
+      ? await lock.acquire({ signal, timeoutMs })
+      : { waited: false, release: () => {} };
+    if (!handle) return cancelled();
     let outcome: HelperOutcome;
     try {
-      outcome = await run(invocation, killAfterMs, { signal });
-    } catch (error) {
-      log(`native dialog: denied (helper failed: ${error instanceof Error ? error.message : error})`);
-      return false;
+      // Another process's dialog just closed: settle after it too.
+      if (handle.waited && settleMs > 0 && !(await sleep(settleMs, signal))) return cancelled();
+      sequence += 1;
+      const invocation = invocationFor(message, dialogTitle(sequence, clientName()));
+      invocation.program = program;
+      try {
+        outcome = await run(invocation, killAfterMs, { signal });
+      } catch (error) {
+        log(`native dialog: denied (helper failed: ${error instanceof Error ? error.message : error})`);
+        return false;
+      } finally {
+        lastClosedAt = now();
+      }
+    } finally {
+      handle.release();
     }
     if (isHelperApproval(platform, outcome)) return true;
+    if (!outcome.aborted && outcome.error === undefined) recordDenial();
     const detail = outcome.aborted
       ? 'call cancelled, dialog closed'
       : outcome.timedOut
@@ -474,16 +853,11 @@ export function createNativeApprover(options: NativeApproverOptions = {}): Appro
   };
 
   let queue: Promise<unknown> = Promise.resolve();
-  return async (request: ApprovalRequest, approval: ApprovalOptions = {}): Promise<boolean> => {
-    const { signal } = approval;
-    // Checked before queueing: an oversized request is refused without showing anything.
-    assertDialogArgumentsFit(request.args);
-    const message = formatApprovalMessage(request);
-    assertDialogFits(message);
+  const answer = (message: string, signal?: AbortSignal): Promise<boolean> => {
     const turn = queue.then(() => ask(message, signal));
     queue = turn.catch(() => undefined);
     if (!signal) return turn;
-    if (signal.aborted) return false;
+    if (signal.aborted) return Promise.resolve(false);
     // Answer deny as soon as the call is cancelled, even while an earlier dialog still
     // holds the queue; an Approve that lands after the abort never counts.
     return new Promise<boolean>((resolve, reject) => {
@@ -500,5 +874,27 @@ export function createNativeApprover(options: NativeApproverOptions = {}): Appro
         }
       );
     });
+  };
+
+  return async (request: ApprovalRequest, approval: ApprovalOptions = {}): Promise<boolean> => {
+    // Checked before queueing: an oversized, paused or duplicate request is refused
+    // without showing anything.
+    assertDialogArgumentsFit(request.args);
+    const message = formatApprovalMessage(request);
+    assertDialogFits(message);
+    assertNotPaused();
+    const key = JSON.stringify([request.command, request.args, request.cwd]);
+    if (inFlight.has(key)) {
+      throw new DuplicateApprovalError(
+        `An identical '${request.command}' request (same arguments and directory) is ` +
+          'already waiting for approval or on screen. Refusing the duplicate; answer that one first.'
+      );
+    }
+    inFlight.add(key);
+    try {
+      return await answer(message, approval.signal);
+    } finally {
+      inFlight.delete(key);
+    }
   };
 }
