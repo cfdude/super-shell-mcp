@@ -232,6 +232,8 @@ Runs a command from the policy. `command` must be a bare name such as `ls`; a pa
 }
 ```
 
+Commands run in the directory the server was started in, and no option changes it. Claude Desktop on macOS starts the extension in `/`, so `package.json` there means `/package.json`. Use full paths. With no shell, `~` and `$HOME` are not expanded.
+
 A command that exits with a non-zero status is reported as an error that keeps its exit code, stdout and stderr. Output over 1 MiB, or a run longer than the timeout, stops the command.
 
 ## Command Policy
