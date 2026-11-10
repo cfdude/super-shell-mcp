@@ -21,9 +21,18 @@ export class PromptTooLargeError extends Error {}
 /**
  * Characters escaped in the approval prompt: everything outside printable ASCII, the
  * double quote that delimits each value, and every character Markdown or HTML would
- * interpret (`< > & \` * _ [ ] \ |`), since clients may render the prompt.
+ * interpret (`< > & \` * _ [ ] |`), since clients may render the prompt. Backslashes are
+ * handled by PROMPT_BACKSLASH.
  */
-const PROMPT_ESCAPE = /[^\x20-\x7e]|["<>&`*_[\]\\|]/g;
+const PROMPT_ESCAPE = /[^\x20-\x7e]|["<>&`*_[\]|]/g;
+
+/**
+ * Backslashes that must be escaped: every one not followed by a letter or digit, and every
+ * one followed by a lowercase `u`. A backslash before any other letter or digit is shown as
+ * it is, so Windows paths stay readable: Markdown shows it literally there, and it can't
+ * start a `\uXXXX` escape, so every `\u` in the prompt is an escape.
+ */
+const PROMPT_BACKSLASH = /\\(?![A-Za-tv-z0-9])/g;
 
 /**
  * Spaces that could hide or pad text: each space of a run of two or more, and a space at
@@ -38,7 +47,10 @@ const PROMPT_SPACES = / {2,}|^ | $/g;
  * view, or change how a client renders the prompt.
  */
 export function escapeForPrompt(value: string): string {
+  // Backslashes first, judged against the original text; the escapes this inserts contain
+  // no character the next two passes touch.
   const escaped = value
+    .replace(PROMPT_BACKSLASH, '\\u005c')
     .replace(PROMPT_ESCAPE, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`)
     .replace(PROMPT_SPACES, (run) => '\\u0020'.repeat(run.length));
   return `"${escaped}"`;

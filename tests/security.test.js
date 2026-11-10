@@ -1075,10 +1075,30 @@ describe('approval prompt markup', () => {
     });
     const argLines = msg.split('\n').filter((l) => /^ {2}\d+\. /.test(l));
     expect(argLines).toHaveLength(2);
-    // The only backslashes left are the visible \uXXXX escapes themselves.
+    // Besides the \uXXXX escapes, a backslash is left only before a letter or digit,
+    // where Markdown shows it literally.
     for (const line of argLines) {
-      expect(line.replace(/\\u[0-9a-f]{4}/g, '')).not.toMatch(/[<>&`*_[\]\\|]/);
+      const bare = line.replace(/\\u[0-9a-f]{4}/g, '');
+      expect(bare).not.toMatch(/[<>&`*_[\]|]/);
+      expect(bare).not.toMatch(/\\(?![A-Za-tv-z0-9])/);
     }
+    expect(argLines[1]).toContain('"C:\\a\\b"');
+  });
+});
+
+describe('approval prompt backslashes', () => {
+  test.each([
+    ['a Windows path stays readable', 'C:\\Windows\\System32\\findstr.exe', '"C:\\Windows\\System32\\findstr.exe"'],
+    ['a backslash before a digit stays', 'a\\1', '"a\\1"'],
+    ['a backslash before lowercase u is escaped, so \\uXXXX is always an escape', 'C:\\users', '"C:\\u005cusers"'],
+    ['a literal \\u0020 cannot pass for an escaped space', 'a\\u0020b', '"a\\u005cu0020b"'],
+    ['a trailing backslash is escaped', 'dir\\', '"dir\\u005c"'],
+    ['a backslash before punctuation is escaped (Markdown would hide it)', 'a\\.b', '"a\\u005c.b"'],
+    ['a double backslash is escaped', 'a\\\\b', '"a\\u005c\\b"'],
+    ['a backslash before a space is escaped', 'a\\ b', '"a\\u005c b"'],
+    ['a backslash before non-ASCII is escaped', 'a\\é', '"a\\u005c\\u00e9"'],
+  ])('%s', (_label, value, expected) => {
+    expect(escapeForPrompt(value)).toBe(expected);
   });
 });
 
