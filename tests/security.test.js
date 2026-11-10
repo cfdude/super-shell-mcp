@@ -1046,6 +1046,12 @@ describe('release hygiene', () => {
     expect(lock.version).toBe(pkg);
     expect(lock.packages[''].version).toBe(pkg);
     expect(read('../manifest.json').version).toBe(pkg);
+    // The MCP Registry entry: its name must equal package.json's mcpName, and both
+    // versions must match the npm version it points to.
+    const server = read('../server.json');
+    expect(server.version).toBe(pkg);
+    expect(server.packages.map((p) => p.version)).toEqual([pkg]);
+    expect(server.name).toBe(read('../package.json').mcpName);
     const src = readFileSync(new URL('../src/server.ts', import.meta.url), 'utf8');
     expect(src).toContain(`const VERSION = '${pkg}';`);
   });
