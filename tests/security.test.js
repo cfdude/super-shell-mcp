@@ -843,9 +843,10 @@ describe('execution', () => {
   ptest('a stat error other than "no such entry" refuses instead of passing', () => {
     const d = tmp();
     const wc = defaultCommands(PlatformType.MACOS).find((e) => e.command === 'wc');
-    // cwd + name past PATH_MAX: stat fails with ENAMETOOLONG, though the child, opening
-    // the short relative name, might not.
-    const deep = `${d}/${'x/'.repeat(600)}`;
+    // A path component over NAME_MAX (255 on macOS and Linux): stat fails with
+    // ENAMETOOLONG on both. (A long path of short components fails only on macOS, whose
+    // PATH_MAX is 1024; Linux allows 4096 and reports ENOENT.)
+    const deep = `${d}/${'x'.repeat(300)}`;
     expect(() => assertNoSpecialFileOperands(wc, ['f'], deep)).toThrow(/could not be checked/);
     // Absence is still fine.
     expect(() => assertNoSpecialFileOperands(wc, ['missing', 'missing/x'], d)).not.toThrow();

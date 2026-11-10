@@ -1382,7 +1382,8 @@ describe('cross-process dialog lock', () => {
     await expect(lockAt(open).acquire({ timeoutMs: 100 })).rejects.toThrow(/writable by other users/);
   });
 
-  test('a lock file that is not a regular file is refused, not followed', async () => {
+  // POSIX only: creating a symlink on Windows needs admin rights or Developer Mode.
+  ptest('a lock file that is not a regular file is refused, not followed', async () => {
     const dir = lockDir();
     mkdirSync(dir, { mode: 0o700 });
     symlinkSync('/etc/hosts', join(dir, LOCK_FILE));
