@@ -5,12 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [3.0.0] - 2026-11-02
+## [3.0.0] - 2026-12-20
 
 This is a breaking security release. Upgrade from any 2.x version.
 
 ### Security
-- **GHSA-9rq7-22jx-rx4w (high) and GHSA-wfc9-5qhq-qp6m.** A SAFE command with no argument list accepted any arguments, so `find` could run arbitrary programs without approval, `rm` included, even though `rm` is forbidden. Any argument mismatch fell back to approval instead of refusing. Commands were matched by basename, so a path to any binary named like a SAFE command ran as SAFE. Fixed by per-command argument allowlists that refuse anything not allowed, removing `find` from the defaults, and resolving bare names only in trusted system directories. Reported by bebold6133 and Rickz1.
+- **GHSA-9rq7-22jx-rx4w (high), GHSA-wfc9-5qhq-qp6m and GHSA-q933-xmwg-x5pc (medium).** A SAFE command with no argument list accepted any arguments, so `find` could run arbitrary programs without approval, `rm` included, even though `rm` is forbidden. Any argument mismatch fell back to approval instead of refusing. Commands were matched by basename, so a path to any binary named like a SAFE command ran as SAFE. Fixed by per-command argument allowlists that refuse anything not allowed, removing `find` from the defaults, and resolving bare names only in trusted system directories. Reported by bebold6133, Rickz1 and ZackaryLoevseth.
 - **GHSA-6w7v-5fp3-6725 (high), CWE-862 (missing authorization).** The model could promote a FORBIDDEN command to SAFE (`add_to_whitelist`, `update_security_level`), remove entries, and approve its own queued requests (`approve_command`). These tools are removed, and the policy is now immutable. Approval now asks the human directly: through MCP form elicitation, or on macOS and Windows, when the client has none (Claude Desktop), through a system dialog the server shows itself. Reported by de3erve.
 - **CWE-78 (OS command injection).** The opt-in shell mode passed arguments to a shell for interpretation. Shell execution is removed entirely.
 - Program resolution is hardened and re-checked after approval. Children get a constructed environment, closed stdin, a timeout and an output limit.
@@ -38,6 +38,10 @@ This is a breaking security release. Upgrade from any 2.x version.
 ### Added
 - Read-only `get_policy` tool. All tools now carry MCP annotations.
 - `SECURITY.md` with the reporting process and known limits.
+
+### Changed
+- Dependencies updated: `@modelcontextprotocol/sdk` 1.32, `zod` 4. `npm audit` reports no known vulnerabilities in runtime dependencies.
+- Development tooling updated: ESLint 10, Jest 30, TypeScript 6.0.
 
 ### Fixed
 - The startup environment check now runs before the SDK loads: `build/index.js` is a small bootstrap that imports the server only after the check passes.
