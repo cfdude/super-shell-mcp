@@ -1,5 +1,5 @@
 {
-  "dxt_version": "0.1",
+  "manifest_version": "0.3",
   "name": "super-shell-mcp",
   "version": "3.0.0",
   "description": "Run allowlisted commands across platforms without a shell, with human approval for risky commands via the client's prompt or a native system dialog",
@@ -43,5 +43,15 @@
       "name": "get_platform_info",
       "description": "Get current platform information"
     }
-  ]
+  ],
+  "compatibility": {
+    "platforms": [
+      "darwin",
+      "win32",
+      "linux"
+    ],
+    "runtimes": {
+      "node": ">=18.0.0"
+    }
+  }
 }

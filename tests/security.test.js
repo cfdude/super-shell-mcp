@@ -1056,7 +1056,7 @@ describe('release hygiene', () => {
     expect(src).toContain(`const VERSION = '${pkg}';`);
   });
 
-  test('the DXT manifest maps none of the removed shell variables', () => {
+  test('the MCPB manifest maps none of the removed shell variables', () => {
     const manifest = readFileSync(new URL('../manifest.json', import.meta.url), 'utf8');
     for (const name of ['SUPER_SHELL_USE_SHELL', 'SUPER_SHELL_ENABLE_SHELL', 'CUSTOM_SHELL', 'SUPER_SHELL_SHELL_PATH']) {
       expect(manifest).not.toContain(name);

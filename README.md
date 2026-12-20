@@ -22,19 +22,18 @@ An MCP (Model Context Protocol) server that runs a fixed set of commands on Wind
 
 ## Install
 
-### Claude Desktop extension (.dxt)
+### Claude Desktop extension (.mcpb)
 
-1. Download the `.dxt` file attached to a 3.x [GitHub release](https://github.com/cfdude/super-shell-mcp/releases). It's a release asset, not a file in this repository.
-2. Install it in one of three ways:
-   - Double-click the file while Claude Desktop is open.
-   - In Claude Desktop, go to **Settings** > **Extensions** > **Advanced settings** > **Install Extension…** and pick the file.
-   - Drag the file onto that Extensions page. Use this or the previous route on Windows, where `.dxt` files often aren't associated with Claude, so double-clicking does nothing useful.
+1. Download the `.mcpb` file attached to a 3.x [GitHub release](https://github.com/cfdude/super-shell-mcp/releases). It's a release asset, not a file in this repository.
+2. In Claude Desktop, go to **Settings** > **Desktop app**, select **Manage** next to **Extensions**, and drag the file onto that page.
 
 No other configuration is needed. Claude Desktop starts the server when it launches.
 
-> ⚠️ Any `.dxt` built before 3.0.0, including the one that used to be committed to this repository, bundles the vulnerable 2.0.x code. Remove it from Claude Desktop and install a 3.x package.
+This is a Claude Desktop extension, not a Claude plugin. Don't use **Upload a plugin**: Claude chat ignores a local MCP server inside a plugin.
 
-To update an installed extension, the new `.dxt` must have a higher version number. To reinstall the same version, uninstall the extension first, then install the file again.
+> ⚠️ Any `.dxt` or `.mcpb` built before 3.0.0, including the `.dxt` that used to be committed to this repository, bundles the vulnerable 2.0.x code. Remove it from Claude Desktop and install a 3.x package.
+
+To update an installed extension, the new `.mcpb` must have a higher version number. To reinstall the same version, uninstall the extension first, then install the file again.
 
 ### npx
 
@@ -253,7 +252,7 @@ Removed in 3.0.0. If any of these is set, **the server refuses to start** and sa
 - **Approval now asks a person directly.** Commands that used to be queued for `approve_command` are now asked about in your client's prompt or, on macOS and Windows when the client can't ask, in a system dialog. Otherwise they are refused.
 - **Stricter defaults:** `find`, `cd` and the Windows cmd builtins are gone. `cat`, `head`, `tail`, `grep` and `findstr` now need approval. Every command has an argument allowlist.
 - **Commands must be bare names.** `/bin/ls` is refused; use `ls`.
-- **Old `.dxt` packages:** remove any pre-3.0.0 extension from Claude Desktop and install a 3.x one.
+- **Old `.dxt` or `.mcpb` packages:** remove any pre-3.0.0 extension from Claude Desktop and install a 3.x one.
 
 See [CHANGELOG.md](CHANGELOG.md) for the full list.
 
