@@ -411,14 +411,16 @@ export class CommandService {
           "(the MCP client did not declare the 'elicitation' capability). Refusing."
       );
     }
-    let approved = false;
+    let approved: boolean;
     try {
       approved = (await this.approver(request, { signal })) === true;
     } catch (error) {
       if (error instanceof ApprovalUnavailableError) throw error;
       assertNotCancelled(request.command, signal, 'during approval');
       const reason = error instanceof Error ? error.message : String(error);
-      throw new Error(`Command '${request.command}' was not approved (${reason}). Refusing.`);
+      throw new Error(`Command '${request.command}' was not approved (${reason}). Refusing.`, {
+        cause: error,
+      });
     }
     assertNotCancelled(request.command, signal, 'during approval');
     if (!approved) {
