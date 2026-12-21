@@ -12,7 +12,6 @@ import { randomBytes } from 'crypto';
 import {
   closeSync,
   fstatSync,
-  ftruncateSync,
   linkSync,
   lstatSync,
   mkdirSync,
@@ -321,7 +320,8 @@ const defaultDeps: HelperDeps = {
  * with `error` set. The helper is registered with the same child tracking as commands, so
  * every server shutdown path kills it, and it is killed after `killAfterMs`, or as soon
  * as `signal` aborts (an outcome with `aborted` set). An already-aborted signal never
- * starts it. `onSpawn` is told the helper's pid once it has started.
+ * starts it. `onSpawn` is told the helper's pid once it has started; if it throws, the
+ * helper is stopped and the outcome carries the error.
  *
  * No shell; stdin closed; on POSIX it leads its own process group. windowsHide is false
  * on purpose: Windows applies a hidden-window start flag to the first window a process
@@ -361,13 +361,6 @@ export function runHelper(
       return;
     }
     deps.track(child);
-    if (child.pid !== undefined && onSpawn) {
-      try {
-        onSpawn(child.pid);
-      } catch {
-        /* recording the pid is best effort */
-      }
-    }
 
     const out: Buffer[] = [];
     const err: Buffer[] = [];
@@ -433,6 +426,17 @@ export function runHelper(
       finish(null, null);
     });
     child.on('close', (code: number | null, signal: string | null) => finish(code, signal));
+
+    if (child.pid !== undefined && onSpawn) {
+      try {
+        onSpawn(child.pid);
+      } catch (error) {
+        // Fail closed: a dialog whose pid could not be recorded is stopped, and the outcome
+        // (resolved once it has exited) carries the error, so it is never an approval.
+        failure ??= error instanceof Error ? error.message : String(error);
+        stop();
+      }
+    }
   });
 }
 
@@ -500,6 +504,7 @@ export interface DialogLockHandle {
   /**
    * Record the pid of the dialog helper in the lock, so the lock is not taken over while
    * that dialog may still be on screen, even if this server dies.
+   * @throws DialogLockError when it cannot be recorded; the lock is then left as it was
    */
   setHelper?(helperPid: number): void;
   /**
@@ -729,12 +734,16 @@ export function createDialogLock(options: DialogLockOptions = {}): DialogLock {
 
   // Stale once the holder is gone and so is its dialog helper, if it recorded one: a
   // helper left behind by a killed server may still have its dialog on screen.
-  const isStale = (holder: { pid: number | null; helper: number | null; mtimeMs: number }) =>
-    holder.pid === null
-      ? Date.now() - holder.mtimeMs > UNREADABLE_LOCK_STALE_MS
-      : holder.pid !== pid &&
-        (Date.now() - holder.mtimeMs > MAX_LOCK_HOLD_MS ||
-          (!isAlive(holder.pid) && (holder.helper === null || !isAlive(holder.helper))));
+  // The age bound applies whatever the pids look like, since either may have been reused.
+  // A lock naming this process's own pid that this process does not hold was left by a
+  // dead server whose pid this one now has.
+  const isStale = (holder: { pid: number | null; helper: number | null; mtimeMs: number }) => {
+    const age = Date.now() - holder.mtimeMs;
+    if (holder.pid === null) return age > UNREADABLE_LOCK_STALE_MS;
+    if (age > MAX_LOCK_HOLD_MS) return true;
+    if (holder.pid === pid) return heldLocks.get(file) !== pid;
+    return !isAlive(holder.pid) && (holder.helper === null || !isAlive(holder.helper));
+  };
 
   const closedFile = path.join(dir, CLOSED_FILE);
 
@@ -769,21 +778,41 @@ export function createDialogLock(options: DialogLockOptions = {}): DialogLock {
     }
   };
 
-  /** Rewrite our own lock file (and only it, by inode) as `pid helperPid`. */
-  const writeHelper = (ino: number, helperPid: number) => {
-    let fd: number;
+  /**
+   * Replace our own lock file (only while it is still ours, by inode) with one holding
+   * `pid helperPid`: written in full to a temporary file, then renamed over the lock, so
+   * the lock is never empty or half written. Returns the new lock file's inode.
+   */
+  const writeHelper = (ino: number, helperPid: number): number => {
+    const failed = (why: string): never => {
+      throw new DialogLockError(`Refusing approval: could not record the dialog helper in the lock (${why}).`);
+    };
+    const tmp = path.join(dir, `${LOCK_FILE}.new.${pid}.${randomBytes(6).toString('hex')}`);
+    let newIno: number;
     try {
-      fd = openSync(file, 'r+');
-    } catch {
-      return; // gone: nothing to record
+      const fd = openSync(tmp, 'wx', 0o600);
+      try {
+        writeSync(fd, `${pid} ${helperPid}`);
+        newIno = fstatSync(fd).ino;
+      } finally {
+        closeSync(fd);
+      }
+    } catch (error) {
+      return failed((error as Error).message);
     }
     try {
-      const st = fstatSync(fd);
-      if (!st.isFile() || st.ino !== ino) return;
-      ftruncateSync(fd, 0);
-      writeSync(fd, `${pid} ${helperPid}`, 0);
-    } finally {
-      closeSync(fd);
+      const st = lstatSync(file);
+      if (!st.isFile() || st.ino !== ino) failed('the lock is no longer held by this server');
+      renameSync(tmp, file);
+      return newIno;
+    } catch (error) {
+      try {
+        unlinkSync(tmp);
+      } catch {
+        /* already gone */
+      }
+      if (error instanceof DialogLockError) throw error;
+      return failed((error as Error).message);
     }
   };
 
@@ -794,8 +823,9 @@ export function createDialogLock(options: DialogLockOptions = {}): DialogLock {
       for (;;) {
         if (signal?.aborted) return null;
         checkDir();
-        const ino = tryCreate();
-        if (ino !== null) {
+        const created = tryCreate();
+        if (created !== null) {
+          let ino: number = created;
           heldLocks.set(file, pid);
           if (!lockExitHookInstalled) {
             lockExitHookInstalled = true;
@@ -822,7 +852,8 @@ export function createDialogLock(options: DialogLockOptions = {}): DialogLock {
               releaseFile(file, pid, ino);
             },
             setHelper: (helperPid: number) => {
-              if (!released) writeHelper(ino, helperPid);
+              if (released) return;
+              ino = writeHelper(ino, helperPid);
             },
           };
         }

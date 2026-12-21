@@ -765,6 +765,31 @@ describe('helper process hygiene', () => {
     expect(spawned).toEqual([4321]);
   });
 
+  test('a helper whose pid cannot be recorded is stopped, and its outcome is never an approval', async () => {
+    const child = fakeChild();
+    child.pid = 4322;
+    const stopped = [];
+    const spawn = () => {
+      setImmediate(() => {
+        child.stdout.emit('data', Buffer.from(MAC_YES));
+        child.emit('close', 0, null);
+      });
+      return child;
+    };
+    const outcome = await runHelper(
+      inv('darwin'),
+      5000,
+      { spawn, track: () => {}, stop: (c) => stopped.push(c) },
+      undefined,
+      () => {
+        throw new Error('disk full');
+      }
+    );
+    expect(stopped).toEqual([child]);
+    expect(outcome.error).toMatch(/disk full/);
+    expect(isHelperApproval('darwin', outcome)).toBe(false);
+  });
+
   test('the server-side timer stops the helper and the outcome is a timeout', async () => {
     const child = fakeChild();
     const stopped = [];
@@ -1403,6 +1428,68 @@ describe('cross-process dialog lock', () => {
     expect(readFileSync(join(dir, LOCK_FILE), 'utf8')).toBe('7300 7301');
     handle.release();
     expect(existsSync(join(dir, LOCK_FILE))).toBe(false);
+  });
+
+  // POSIX only: a read-only directory is how the write is made to fail; root ignores it.
+  (POSIX && process.getuid() !== 0 ? test : test.skip)(
+    'a helper pid that cannot be recorded leaves the lock intact and throws',
+    async () => {
+      const dir = lockDir();
+      const handle = await lockAt(dir, { pid: 7350, isAlive: () => true }).acquire({ timeoutMs: 1000 });
+      chmodSync(dir, 0o500);
+      try {
+        expect(() => handle.setHelper(7351)).toThrow(/could not record/);
+        expect(readFileSync(join(dir, LOCK_FILE), 'utf8')).toBe('7350');
+      } finally {
+        chmodSync(dir, 0o700);
+      }
+      handle.release();
+      expect(existsSync(join(dir, LOCK_FILE))).toBe(false);
+    }
+  );
+
+  test('a helper pid is not recorded into a lock that is no longer ours', async () => {
+    const dir = lockDir();
+    const handle = await lockAt(dir, { pid: 7360, isAlive: () => true }).acquire({ timeoutMs: 1000 });
+    const file = join(dir, LOCK_FILE);
+    rmSync(file);
+    writeFileSync(file, '7370', { mode: 0o600 });
+    expect(() => handle.setHelper(7361)).toThrow(/could not record/);
+    expect(readFileSync(file, 'utf8')).toBe('7370');
+    handle.release();
+    expect(readFileSync(file, 'utf8')).toBe('7370');
+  });
+
+  test('a lock naming this process that this process does not hold is stale (pid reuse)', async () => {
+    const dir = lockDir();
+    mkdirSync(dir, { mode: 0o700 });
+    // A dead server's lock, whose pid this new server happens to have.
+    writeFileSync(join(dir, LOCK_FILE), '7500', { mode: 0o600 });
+    const handle = await lockAt(dir, { pid: 7500, isAlive: () => true }).acquire({ timeoutMs: 1000 });
+    expect(handle).not.toBeNull();
+    handle.release();
+  });
+
+  test('a lock this process does hold is not taken by another approver in the same process', async () => {
+    const dir = lockDir();
+    const held = await lockAt(dir, { pid: 7600, isAlive: () => true }).acquire({ timeoutMs: 1000 });
+    await expect(lockAt(dir, { pid: 7600, isAlive: () => true }).acquire({ timeoutMs: 50 })).rejects.toThrow(
+      /another super-shell-mcp approval dialog/
+    );
+    held.release();
+  });
+
+  test('a lock older than any dialog can last is stale even when this process holds it', async () => {
+    const dir = lockDir();
+    const file = join(dir, LOCK_FILE);
+    const held = await lockAt(dir, { pid: 7700, isAlive: () => true }).acquire({ timeoutMs: 1000 });
+    held.setHelper(7701);
+    const old = (Date.now() - MAX_LOCK_HOLD_MS - 1000) / 1000;
+    utimesSync(file, old, old);
+    const handle = await lockAt(dir, { pid: 7700, isAlive: () => true }).acquire({ timeoutMs: 1000 });
+    expect(readFileSync(file, 'utf8')).toBe('7700');
+    handle.release();
+    held.release();
   });
 
   test('the approver records the helper pid in the lock while the dialog is up', async () => {
