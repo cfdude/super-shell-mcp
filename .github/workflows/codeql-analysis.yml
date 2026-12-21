@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: [ 'javascript' ]  # Add other languages as needed: python, java, go, cpp, etc.
+        language: [ 'javascript', 'actions' ]  # actions: scan the workflow files too
 
     steps:
     - name: Checkout repository
