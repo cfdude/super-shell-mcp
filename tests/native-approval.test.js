@@ -751,6 +751,20 @@ describe('helper process hygiene', () => {
     expect(tracked).toEqual([child]);
   });
 
+  test('the helper pid is reported once it is spawned', async () => {
+    const child = fakeChild();
+    child.pid = 4321;
+    const spawned = [];
+    const spawn = () => {
+      setImmediate(() => child.emit('close', 1, null));
+      return child;
+    };
+    await runHelper(inv('darwin'), 5000, { spawn, track: () => {}, stop: () => {} }, undefined, (pid) =>
+      spawned.push(pid)
+    );
+    expect(spawned).toEqual([4321]);
+  });
+
   test('the server-side timer stops the helper and the outcome is a timeout', async () => {
     const child = fakeChild();
     const stopped = [];
@@ -1363,6 +1377,47 @@ describe('cross-process dialog lock', () => {
     expect(readdirSync(dir)).toEqual([LOCK_FILE]);
     handleA.release();
     expect(readdirSync(dir)).toEqual([]);
+  });
+
+  test('a lock whose server is gone but whose dialog helper is still alive is not stale', async () => {
+    const dir = lockDir();
+    mkdirSync(dir, { mode: 0o700 });
+    const file = join(dir, LOCK_FILE);
+    // Server 7100 was killed; its dialog helper 7101 may still be on screen.
+    writeFileSync(file, '7100 7101', { mode: 0o600 });
+    const helperAlive = lockAt(dir, { pid: 7200, isAlive: (p) => p === 7101 });
+    await expect(helperAlive.acquire({ timeoutMs: 50 })).rejects.toThrow(/another super-shell-mcp approval dialog/);
+    expect(readFileSync(file, 'utf8')).toBe('7100 7101');
+    // Once the helper is gone too, the lock is stale.
+    const bothGone = lockAt(dir, { pid: 7200, isAlive: () => false });
+    const handle = await bothGone.acquire({ timeoutMs: 1000 });
+    expect(readFileSync(file, 'utf8')).toBe('7200');
+    handle.release();
+    expect(existsSync(file)).toBe(false);
+  });
+
+  test('the holder records its dialog helper pid in the lock, and release still removes it', async () => {
+    const dir = lockDir();
+    const handle = await lockAt(dir, { pid: 7300, isAlive: () => true }).acquire({ timeoutMs: 1000 });
+    handle.setHelper(7301);
+    expect(readFileSync(join(dir, LOCK_FILE), 'utf8')).toBe('7300 7301');
+    handle.release();
+    expect(existsSync(join(dir, LOCK_FILE))).toBe(false);
+  });
+
+  test('the approver records the helper pid in the lock while the dialog is up', async () => {
+    const dir = lockDir();
+    const lock = createDialogLock({ dir, pollMs: 5, pid: 7400, isAlive: () => true });
+    let during;
+    const run = async (_inv, _kill, options) => {
+      options.onSpawn(7401);
+      during = readFileSync(join(dir, LOCK_FILE), 'utf8');
+      return ok(MAC_YES);
+    };
+    const approve = createNativeApprover({ platform: 'darwin', env: {}, settleMs: 0, lock, run, verifyHelper: verify });
+    await expect(approve(request)).resolves.toBe(true);
+    expect(during).toBe('7400 7401');
+    expect(existsSync(join(dir, LOCK_FILE))).toBe(false);
   });
 
   test('an unreadable pid is held while fresh, stale once a few seconds old', async () => {

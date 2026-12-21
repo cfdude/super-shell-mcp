@@ -12,6 +12,7 @@ import { randomBytes } from 'crypto';
 import {
   closeSync,
   fstatSync,
+  ftruncateSync,
   linkSync,
   lstatSync,
   mkdirSync,
@@ -320,7 +321,7 @@ const defaultDeps: HelperDeps = {
  * with `error` set. The helper is registered with the same child tracking as commands, so
  * every server shutdown path kills it, and it is killed after `killAfterMs`, or as soon
  * as `signal` aborts (an outcome with `aborted` set). An already-aborted signal never
- * starts it.
+ * starts it. `onSpawn` is told the helper's pid once it has started.
  *
  * No shell; stdin closed; on POSIX it leads its own process group. windowsHide is false
  * on purpose: Windows applies a hidden-window start flag to the first window a process
@@ -330,7 +331,8 @@ export function runHelper(
   invocation: HelperInvocation,
   killAfterMs: number,
   deps: HelperDeps = defaultDeps,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onSpawn?: (pid: number) => void
 ): Promise<HelperOutcome> {
   return new Promise((resolve) => {
     if (signal?.aborted) {
@@ -359,6 +361,13 @@ export function runHelper(
       return;
     }
     deps.track(child);
+    if (child.pid !== undefined && onSpawn) {
+      try {
+        onSpawn(child.pid);
+      } catch {
+        /* recording the pid is best effort */
+      }
+    }
 
     const out: Buffer[] = [];
     const err: Buffer[] = [];
@@ -488,6 +497,11 @@ export class DialogLockError extends Error {}
 export interface DialogLockHandle {
   waited: boolean;
   release(): void;
+  /**
+   * Record the pid of the dialog helper in the lock, so the lock is not taken over while
+   * that dialog may still be on screen, even if this server dies.
+   */
+  setHelper?(helperPid: number): void;
 }
 
 /** One super-shell approval dialog per user on screen at a time, across processes. */
@@ -549,11 +563,21 @@ function defaultIsAlive(pid: number): boolean {
 const heldLocks = new Map<string, number>();
 let lockExitHookInstalled = false;
 
+/**
+ * Parse a lock file: the holder's pid, then optionally a space and its dialog helper's
+ * pid. Null pids when it is anything else (for example, still being written).
+ */
+function parseLock(raw: string): { pid: number | null; helper: number | null } {
+  const m = /^(\d+)(?: (\d+))?$/.exec(raw.trim());
+  if (!m) return { pid: null, helper: null };
+  return { pid: Number(m[1]), helper: m[2] === undefined ? null : Number(m[2]) };
+}
+
 function releaseFile(file: string, pid: number, ino: number): void {
   heldLocks.delete(file);
   try {
     const st = lstatSync(file);
-    if (st.isFile() && st.ino === ino && readFileSync(file, 'utf8') === String(pid)) {
+    if (st.isFile() && st.ino === ino && parseLock(readFileSync(file, 'utf8')).pid === pid) {
       unlinkSync(file);
     }
   } catch {
@@ -565,7 +589,8 @@ function releaseFile(file: string, pid: number, ino: number): void {
  * An O_EXCL lock file in a per-user directory under the temp directory. The directory is
  * created 0700 and must be a real directory (not a symbolic link), owned by this user
  * (except on Windows), and not writable by others. The file is created exclusively, mode
- * 0600, and holds the holder's pid; it is stale once that pid is gone (ESRCH).
+ * 0600, and holds the holder's pid, then its dialog helper's pid once the helper starts.
+ * It is stale once both are gone (ESRCH), or once it is older than MAX_LOCK_HOLD_MS.
  *
  * A stale file is never unlinked by name, because unlink acts on whatever file has the
  * name by then, which may be a fresh lock another waiter just created. It is renamed to
@@ -626,7 +651,13 @@ export function createDialogLock(options: DialogLockOptions = {}): DialogLock {
   };
 
   /** Who holds the lock: null if the file vanished meanwhile. */
-  const readHolder = (): { pid: number | null; ino: number; mtimeMs: number; raw: string } | null => {
+  const readHolder = (): {
+    pid: number | null;
+    helper: number | null;
+    ino: number;
+    mtimeMs: number;
+    raw: string;
+  } | null => {
     let st;
     try {
       st = lstatSync(file);
@@ -640,8 +671,7 @@ export function createDialogLock(options: DialogLockOptions = {}): DialogLock {
     } catch {
       return null;
     }
-    const holder = /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : null;
-    return { pid: holder, ino: st.ino, mtimeMs: st.mtimeMs, raw };
+    return { ...parseLock(raw), ino: st.ino, mtimeMs: st.mtimeMs, raw };
   };
 
   /** Remove the file judged stale, and only that file; see the doc comment above. */
@@ -688,11 +718,32 @@ export function createDialogLock(options: DialogLockOptions = {}): DialogLock {
     }
   };
 
-  const isStale = (holder: { pid: number | null; mtimeMs: number }) =>
+  // Stale once the holder is gone and so is its dialog helper, if it recorded one: a
+  // helper left behind by a killed server may still have its dialog on screen.
+  const isStale = (holder: { pid: number | null; helper: number | null; mtimeMs: number }) =>
     holder.pid === null
       ? Date.now() - holder.mtimeMs > UNREADABLE_LOCK_STALE_MS
       : holder.pid !== pid &&
-        (Date.now() - holder.mtimeMs > MAX_LOCK_HOLD_MS || !isAlive(holder.pid));
+        (Date.now() - holder.mtimeMs > MAX_LOCK_HOLD_MS ||
+          (!isAlive(holder.pid) && (holder.helper === null || !isAlive(holder.helper))));
+
+  /** Rewrite our own lock file (and only it, by inode) as `pid helperPid`. */
+  const writeHelper = (ino: number, helperPid: number) => {
+    let fd: number;
+    try {
+      fd = openSync(file, 'r+');
+    } catch {
+      return; // gone: nothing to record
+    }
+    try {
+      const st = fstatSync(fd);
+      if (!st.isFile() || st.ino !== ino) return;
+      ftruncateSync(fd, 0);
+      writeSync(fd, `${pid} ${helperPid}`, 0);
+    } finally {
+      closeSync(fd);
+    }
+  };
 
   return {
     async acquire({ signal, timeoutMs }) {
@@ -709,7 +760,7 @@ export function createDialogLock(options: DialogLockOptions = {}): DialogLock {
             process.on('exit', () => {
               for (const [f, p] of heldLocks) {
                 try {
-                  if (readFileSync(f, 'utf8') === String(p)) unlinkSync(f);
+                  if (parseLock(readFileSync(f, 'utf8')).pid === p) unlinkSync(f);
                 } catch {
                   /* already gone */
                 }
@@ -723,6 +774,9 @@ export function createDialogLock(options: DialogLockOptions = {}): DialogLock {
               if (released) return;
               released = true;
               releaseFile(file, pid, ino);
+            },
+            setHelper: (helperPid: number) => {
+              if (!released) writeHelper(ino, helperPid);
             },
           };
         }
@@ -760,7 +814,7 @@ export interface NativeApproverOptions {
   run?: (
     invocation: HelperInvocation,
     killAfterMs: number,
-    options: { signal?: AbortSignal }
+    options: { signal?: AbortSignal; onSpawn?: (pid: number) => void }
   ) => Promise<HelperOutcome>;
   /** Checks the helper and returns the path to start (default: root-ownership checks). */
   verifyHelper?: (invocation: HelperInvocation) => string;
@@ -813,8 +867,8 @@ export function createNativeApprover(options: NativeApproverOptions = {}): Appro
   const timeoutMs = options.timeoutMs ?? APPROVAL_TIMEOUT_MS;
   const run =
     options.run ??
-    ((invocation, killAfterMs, { signal }) =>
-      runHelper(invocation, killAfterMs, defaultDeps, signal));
+    ((invocation, killAfterMs, { signal, onSpawn }) =>
+      runHelper(invocation, killAfterMs, defaultDeps, signal, onSpawn));
   const verifyHelper = options.verifyHelper ?? defaultVerifyHelper;
   const clientName = options.clientName ?? (() => undefined);
   const settleMs = options.settleMs ?? DIALOG_SETTLE_MS;
@@ -887,7 +941,10 @@ export function createNativeApprover(options: NativeApproverOptions = {}): Appro
       const invocation = invocationFor(message, dialogTitle(sequence, clientName()));
       invocation.program = program;
       try {
-        outcome = await run(invocation, killAfterMs, { signal });
+        outcome = await run(invocation, killAfterMs, {
+          signal,
+          onSpawn: (helperPid) => handle.setHelper?.(helperPid),
+        });
       } catch (error) {
         log(`native dialog: denied (helper failed: ${error instanceof Error ? error.message : error})`);
         return false;
