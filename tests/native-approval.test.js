@@ -1498,6 +1498,74 @@ describe('cross-process dialog lock', () => {
     held.release();
   });
 
+  test('a lock naming this pid but not held here still waits while its recorded helper is alive', async () => {
+    const dir = lockDir();
+    mkdirSync(dir, { mode: 0o700 });
+    const file = join(dir, LOCK_FILE);
+    const foreign = `7900 t${'2'.repeat(32)} 7901`;
+    writeFileSync(file, foreign, { mode: 0o600 });
+    await expect(
+      lockAt(dir, { pid: 7900, isAlive: (p) => p === 7901 }).acquire({ timeoutMs: 50 })
+    ).rejects.toThrow(/another super-shell-mcp approval dialog/);
+    expect(readFileSync(file, 'utf8')).toBe(foreign);
+    const handle = await lockAt(dir, { pid: 7900, isAlive: () => false }).acquire({ timeoutMs: 1000 });
+    expect(readFileSync(file, 'utf8')).toMatch(holds(7900));
+    handle.release();
+  });
+
+  // POSIX only, and not as root: a mode-000 file is how the read is made to fail.
+  (POSIX && process.getuid() !== 0 ? test : test.skip)(
+    'a lock file that exists but cannot be read is refused at once, not retried in a loop',
+    async () => {
+      const dir = lockDir();
+      mkdirSync(dir, { mode: 0o700 });
+      const file = join(dir, LOCK_FILE);
+      writeFileSync(file, `1 t${'3'.repeat(32)}`, { mode: 0o000 });
+      try {
+        const started = Date.now();
+        await expect(lockAt(dir, { pid: 7950, isAlive: () => true }).acquire({ timeoutMs: 60000 })).rejects.toThrow(
+          /could not be read/
+        );
+        expect(Date.now() - started).toBeLessThan(2000);
+      } finally {
+        chmodSync(file, 0o600);
+      }
+    }
+  );
+
+  describe('on ordinary exit', () => {
+    const lockModule = new globalThis.URL('../build/native-approval.js', import.meta.url).href;
+    /** A child process that takes the lock, maybe records a helper pid, and exits normally. */
+    const exitWith = (dir, helper) =>
+      spawnSync(process.execPath, [
+        '--input-type=module',
+        '-e',
+        `const { createDialogLock } = await import(${JSON.stringify(lockModule)});
+         const h = await createDialogLock({ dir: ${JSON.stringify(dir)} }).acquire({ timeoutMs: 1000 });
+         ${helper === undefined ? '' : `h.setHelper(${helper});`}
+         process.exit(0);`,
+      ]);
+
+    test('a lock with no helper recorded is removed', () => {
+      const dir = lockDir();
+      expect(exitWith(dir).status).toBe(0);
+      expect(existsSync(join(dir, LOCK_FILE))).toBe(false);
+    });
+
+    test('a lock whose recorded helper has exited is removed', () => {
+      const dir = lockDir();
+      expect(exitWith(dir, deadPid()).status).toBe(0);
+      expect(existsSync(join(dir, LOCK_FILE))).toBe(false);
+    });
+
+    test('a lock whose recorded helper may still be on screen is left for the next server', () => {
+      const dir = lockDir();
+      // This test process stands in for a helper that is still running.
+      expect(exitWith(dir, process.pid).status).toBe(0);
+      expect(readFileSync(join(dir, LOCK_FILE), 'utf8')).toMatch(new RegExp(` ${process.pid}$`));
+    });
+  });
+
   test('a lock this process does hold is not taken by another approver in the same process', async () => {
     const dir = lockDir();
     const held = await lockAt(dir, { pid: 7600, isAlive: () => true }).acquire({ timeoutMs: 1000 });

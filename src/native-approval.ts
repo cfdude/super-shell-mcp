@@ -11,6 +11,8 @@ import { spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from 'child_
 import { randomBytes } from 'crypto';
 import {
   closeSync,
+  constants as fsConstants,
+  fstatSync,
   linkSync,
   lstatSync,
   mkdirSync,
@@ -573,8 +575,28 @@ function defaultIsAlive(pid: number): boolean {
 }
 
 /** Lock files still held by this process, released if it exits without releasing them. */
-const heldLocks = new Map<string, string>();
+const heldLocks = new Map<
+  string,
+  { token: string; helper: number | null; isAlive: (pid: number) => boolean }
+>();
 let lockExitHookInstalled = false;
+
+/**
+ * On ordinary exit, remove each lock this process still holds, unless it recorded a
+ * dialog helper that cannot be confirmed gone: the helper was only just told to stop, and
+ * its dialog may still be on screen. That lock is left, with the helper's pid, for the
+ * next server, which takes it over once the helper is gone (or the lock is too old).
+ */
+function releaseHeldLocksOnExit(): void {
+  for (const [f, held] of heldLocks) {
+    try {
+      if (held.helper !== null && held.isAlive(held.helper)) continue;
+      if (lockHasToken(f, held.token)) unlinkSync(f);
+    } catch {
+      /* already gone */
+    }
+  }
+}
 
 /** A fresh, unguessable token for one acquisition: `t` and 32 hex digits. */
 function newLockToken(): string {
@@ -607,7 +629,7 @@ function lockHasToken(file: string, token: string): boolean {
 }
 
 function releaseFile(file: string, token: string): void {
-  if (heldLocks.get(file) === token) heldLocks.delete(file);
+  if (heldLocks.get(file)?.token === token) heldLocks.delete(file);
   try {
     if (lockHasToken(file, token)) unlinkSync(file);
   } catch {
@@ -627,8 +649,8 @@ function releaseFile(file: string, token: string): void {
  * name by then, which may be a fresh lock another waiter just created. It is renamed to
  * a unique tombstone instead (rename is atomic, so only one waiter moves any given
  * file), and the tombstone is deleted only if it is the very file judged stale (same
- * content, which includes that acquisition's token). Otherwise it is someone's fresh lock, and is linked back under
- * the lock name, which fails rather than overwrite a lock created in between. One race
+ * content, which includes that acquisition's token, and modification time). Otherwise it
+ * is someone's fresh lock, and is linked back under the lock name, which fails rather than overwrite a lock created in between. One race
  * remains: if a third waiter creates a lock in the instant the name is empty, the moved
  * lock cannot go back, and two holders can each show a dialog.
  */
@@ -682,32 +704,42 @@ export function createDialogLock(options: DialogLockOptions = {}): DialogLock {
     }
   };
 
+  /**
+   * One file's age and content, read through a single descriptor so both describe the
+   * same file. Null only if `name` does not exist; any other failure refuses, so a lock
+   * that exists but can't be read is never retried in a tight loop.
+   */
+  const snapshot = (name: string): { mtimeMs: number; raw: string } | null => {
+    const gone = (error: unknown) => (error as { code?: string }).code === 'ENOENT';
+    let fd: number;
+    try {
+      if (!lstatSync(name).isFile()) refuse(`file ${name} is not a regular file`);
+      fd = openSync(name, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    } catch (error) {
+      if (error instanceof DialogLockError) throw error;
+      if (gone(error)) return null;
+      return refuse(`file ${name} could not be read (${(error as Error).message})`);
+    }
+    try {
+      const st = fstatSync(fd);
+      if (!st.isFile()) refuse(`file ${name} is not a regular file`);
+      return { mtimeMs: st.mtimeMs, raw: readFileSync(fd, 'utf8') };
+    } catch (error) {
+      if (error instanceof DialogLockError) throw error;
+      return refuse(`file ${name} could not be read (${(error as Error).message})`);
+    } finally {
+      closeSync(fd);
+    }
+  };
+
   /** Who holds the lock: null if the file vanished meanwhile. */
-  const readHolder = (): {
-    pid: number | null;
-    token: string | null;
-    helper: number | null;
-    mtimeMs: number;
-    raw: string;
-  } | null => {
-    let st;
-    try {
-      st = lstatSync(file);
-    } catch {
-      return null;
-    }
-    if (!st.isFile()) refuse(`file ${file} is not a regular file`);
-    let raw: string;
-    try {
-      raw = readFileSync(file, 'utf8');
-    } catch {
-      return null;
-    }
-    return { ...parseLock(raw), mtimeMs: st.mtimeMs, raw };
+  const readHolder = () => {
+    const snap = snapshot(file);
+    return snap ? { ...parseLock(snap.raw), ...snap } : null;
   };
 
   /** Remove the file judged stale, and only that file; see the doc comment above. */
-  const removeStale = (holder: { raw: string }) => {
+  const removeStale = (holder: { raw: string; mtimeMs: number }) => {
     const tomb = path.join(dir, `${LOCK_FILE}.stale.${pid}.${randomBytes(6).toString('hex')}`);
     options.beforeStaleRemove?.();
     try {
@@ -717,8 +749,9 @@ export function createDialogLock(options: DialogLockOptions = {}): DialogLock {
     }
     let same = false;
     try {
-      // Content, not inode: it carries the token of the acquisition judged stale.
-      same = lstatSync(tomb).isFile() && readFileSync(tomb, 'utf8') === holder.raw;
+      // Content (with its token) and age, not inode, read as one file; rename keeps both.
+      const moved = snapshot(tomb);
+      same = moved !== null && moved.raw === holder.raw && moved.mtimeMs === holder.mtimeMs;
     } catch {
       /* unreadable: treat as not the same file */
     }
@@ -754,7 +787,7 @@ export function createDialogLock(options: DialogLockOptions = {}): DialogLock {
   // helper left behind by a killed server may still have its dialog on screen.
   // The age bound applies whatever the pids look like, since either may have been reused.
   // A lock naming this process's own pid that this process does not hold was left by a
-  // dead server whose pid this one now has.
+  // dead server whose pid this one now has; it is stale once its helper, if any, is gone.
   const isStale = (holder: {
     pid: number | null;
     token: string | null;
@@ -764,8 +797,11 @@ export function createDialogLock(options: DialogLockOptions = {}): DialogLock {
     const age = Date.now() - holder.mtimeMs;
     if (holder.pid === null) return age > UNREADABLE_LOCK_STALE_MS;
     if (age > MAX_LOCK_HOLD_MS) return true;
-    if (holder.pid === pid) return holder.token === null || heldLocks.get(file) !== holder.token;
-    return !isAlive(holder.pid) && (holder.helper === null || !isAlive(holder.helper));
+    const helperGone = holder.helper === null || !isAlive(holder.helper);
+    if (holder.pid === pid) {
+      return (holder.token === null || heldLocks.get(file)?.token !== holder.token) && helperGone;
+    }
+    return !isAlive(holder.pid) && helperGone;
   };
 
   const closedFile = path.join(dir, CLOSED_FILE);
@@ -811,14 +847,23 @@ export function createDialogLock(options: DialogLockOptions = {}): DialogLock {
       throw new DialogLockError(`Refusing approval: could not record the dialog helper in the lock (${why}).`);
     };
     const tmp = path.join(dir, `${LOCK_FILE}.new.${pid}.${randomBytes(6).toString('hex')}`);
+    let created = false;
     try {
       const fd = openSync(tmp, 'wx', 0o600);
+      created = true;
       try {
         writeSync(fd, `${pid} ${token} ${helperPid}`);
       } finally {
         closeSync(fd);
       }
     } catch (error) {
+      if (created) {
+        try {
+          unlinkSync(tmp);
+        } catch {
+          /* already gone */
+        }
+      }
       return failed((error as Error).message);
     }
     try {
@@ -844,18 +889,11 @@ export function createDialogLock(options: DialogLockOptions = {}): DialogLock {
         checkDir();
         const token = tryCreate();
         if (token !== null) {
-          heldLocks.set(file, token);
+          const held = { token, helper: null as number | null, isAlive };
+          heldLocks.set(file, held);
           if (!lockExitHookInstalled) {
             lockExitHookInstalled = true;
-            process.on('exit', () => {
-              for (const [f, t] of heldLocks) {
-                try {
-                  if (lockHasToken(f, t)) unlinkSync(f);
-                } catch {
-                  /* already gone */
-                }
-              }
-            });
+            process.on('exit', releaseHeldLocksOnExit);
           }
           let released = false;
           return {
@@ -872,6 +910,7 @@ export function createDialogLock(options: DialogLockOptions = {}): DialogLock {
             setHelper: (helperPid: number) => {
               if (released) return;
               writeHelper(token, helperPid);
+              held.helper = helperPid;
             },
           };
         }
