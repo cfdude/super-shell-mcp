@@ -59,7 +59,9 @@ describe('CommandService platform policy', () => {
       },
     });
     const [command, args] = windows
-      ? ['attrib', ['+R', join(work, 'missing.txt')]]
+      ? // A relative operand without whitespace: an absolute temp path with a space
+      // would be refused before the approver is asked.
+      ['attrib', ['+R', 'missing.txt']]
       : ['mkdir', [join(work, 'test-dir')]];
 
     await expect(svc.executeCommand(command, args)).rejects.toThrow(/not approved/);
