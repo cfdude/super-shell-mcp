@@ -96,6 +96,9 @@ describe('real macOS approval dialog', () => {
       await client.close();
       expect(await until(() => dialogPids().length === 0, 5000)).toBe(true);
     } finally {
+      // Closed here too, so a failed assertion still closes the client. A second close is
+      // harmless, and a close that throws does not skip the cleanup after it.
+      await client.close().catch(() => {});
       for (const pid of dialogPids()) process.kill(pid, 'SIGKILL');
       call.abort();
       await result;
