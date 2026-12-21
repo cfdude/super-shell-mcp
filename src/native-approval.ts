@@ -8,14 +8,17 @@
  * started from a fixed absolute path, never from PATH.
  */
 import { spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from 'child_process';
+import { randomBytes } from 'crypto';
 import {
   closeSync,
   fstatSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
   realpathSync,
+  renameSync,
   statSync,
   unlinkSync,
   writeSync,
@@ -510,6 +513,8 @@ export interface DialogLockOptions {
   platform?: string;
   now?: () => number;
   sleep?: Sleep;
+  /** Test seam: runs just before a stale lock is moved aside. */
+  beforeStaleRemove?: () => void;
 }
 
 const LOCK_FILE = 'dialog.lock';
@@ -560,9 +565,16 @@ function releaseFile(file: string, pid: number, ino: number): void {
  * An O_EXCL lock file in a per-user directory under the temp directory. The directory is
  * created 0700 and must be a real directory (not a symbolic link), owned by this user
  * (except on Windows), and not writable by others. The file is created exclusively, mode
- * 0600, and holds the holder's pid; it is stale once that pid is gone (ESRCH). A stale
- * file is re-read just before it is removed, and removed only if unchanged, which
- * narrows (but cannot close) the window in which two waiters both remove it.
+ * 0600, and holds the holder's pid; it is stale once that pid is gone (ESRCH).
+ *
+ * A stale file is never unlinked by name, because unlink acts on whatever file has the
+ * name by then, which may be a fresh lock another waiter just created. It is renamed to
+ * a unique tombstone instead (rename is atomic, so only one waiter moves any given
+ * file), and the tombstone is deleted only if it is the very file judged stale (same
+ * inode and content). Otherwise it is someone's fresh lock, and is linked back under
+ * the lock name, which fails rather than overwrite a lock created in between. One race
+ * remains: if a third waiter creates a lock in the instant the name is empty, the moved
+ * lock cannot go back, and two holders can each show a dialog.
  */
 export function createDialogLock(options: DialogLockOptions = {}): DialogLock {
   const platform = options.platform ?? process.platform;
@@ -632,6 +644,50 @@ export function createDialogLock(options: DialogLockOptions = {}): DialogLock {
     return { pid: holder, ino: st.ino, mtimeMs: st.mtimeMs, raw };
   };
 
+  /** Remove the file judged stale, and only that file; see the doc comment above. */
+  const removeStale = (holder: { ino: number; raw: string }) => {
+    const tomb = path.join(dir, `${LOCK_FILE}.stale.${pid}.${randomBytes(6).toString('hex')}`);
+    options.beforeStaleRemove?.();
+    try {
+      renameSync(file, tomb);
+    } catch {
+      return; // already gone: someone else moved or released it
+    }
+    let same = false;
+    try {
+      const st = lstatSync(tomb);
+      same = st.isFile() && st.ino === holder.ino && readFileSync(tomb, 'utf8') === holder.raw;
+    } catch {
+      /* unreadable: treat as not the same file */
+    }
+    if (!same) {
+      // A fresh lock was moved: put it back, never over a lock created meanwhile.
+      try {
+        linkSync(tomb, file);
+      } catch (error) {
+        const code = (error as { code?: string }).code;
+        if (code !== 'EEXIST') {
+          // No hard links on this file system: rename back only if the name is still free.
+          try {
+            lstatSync(file);
+          } catch {
+            try {
+              renameSync(tomb, file);
+              return;
+            } catch {
+              /* leave the tombstone */
+            }
+          }
+        }
+      }
+    }
+    try {
+      unlinkSync(tomb);
+    } catch {
+      /* already gone */
+    }
+  };
+
   const isStale = (holder: { pid: number | null; mtimeMs: number }) =>
     holder.pid === null
       ? Date.now() - holder.mtimeMs > UNREADABLE_LOCK_STALE_MS
@@ -672,14 +728,7 @@ export function createDialogLock(options: DialogLockOptions = {}): DialogLock {
         }
         const holder = readHolder();
         if (holder && isStale(holder)) {
-          const again = readHolder();
-          if (again && again.ino === holder.ino && again.raw === holder.raw) {
-            try {
-              unlinkSync(file);
-            } catch {
-              /* someone else removed it */
-            }
-          }
+          removeStale(holder);
           continue;
         }
         if (holder === null) continue;

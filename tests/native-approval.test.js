@@ -13,6 +13,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   statSync,
@@ -1332,6 +1333,36 @@ describe('cross-process dialog lock', () => {
     const handle = await lockAt(dir, { pid: 2002 }).acquire({ timeoutMs: 1000 });
     expect(readFileSync(join(dir, LOCK_FILE), 'utf8')).toBe('2002');
     handle.release();
+  });
+
+  test('two waiters recovering the same stale lock never both hold it', async () => {
+    const dir = lockDir();
+    mkdirSync(dir, { mode: 0o700 });
+    const dead = deadPid();
+    writeFileSync(join(dir, LOCK_FILE), String(dead), { mode: 0o600 });
+    const isAlive = (p) => p !== dead;
+    const lockA = lockAt(dir, { pid: 4001, isAlive });
+    let first;
+    let raced = false;
+    // B has judged the dead holder's lock stale. Just before B removes it, A judges it
+    // stale too, recovers it and creates its own lock; all of that runs synchronously.
+    const lockB = lockAt(dir, {
+      pid: 4002,
+      isAlive,
+      beforeStaleRemove: () => {
+        if (raced) return;
+        raced = true;
+        first = lockA.acquire({ timeoutMs: 1000 });
+      },
+    });
+    await expect(lockB.acquire({ timeoutMs: 50 })).rejects.toThrow(/another super-shell-mcp approval dialog/);
+    expect(raced).toBe(true);
+    const handleA = await first;
+    expect(handleA).not.toBeNull();
+    expect(readFileSync(join(dir, LOCK_FILE), 'utf8')).toBe('4001');
+    expect(readdirSync(dir)).toEqual([LOCK_FILE]);
+    handleA.release();
+    expect(readdirSync(dir)).toEqual([]);
   });
 
   test('an unreadable pid is held while fresh, stale once a few seconds old', async () => {
