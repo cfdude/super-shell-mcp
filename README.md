@@ -37,7 +37,7 @@ To update an installed extension, the new `.mcpb` must have a higher version num
 
 ### npx
 
-The package is on npm as [`super-shell-mcp`](https://www.npmjs.com/package/super-shell-mcp). With npx there's nothing to clone or build; your MCP client runs it with `npx -y super-shell-mcp`, as shown in [Client configuration](#client-configuration). `npx -y super-shell-mcp` always fetches the latest published version. Use `super-shell-mcp@3` to stay on 3.x.
+The package is on npm as [`super-shell-mcp`](https://www.npmjs.com/package/super-shell-mcp). With npx there's nothing to clone or build; your MCP client runs it with `npx -y super-shell-mcp`, as shown in [Client configuration](#client-configuration). Without a version, npx runs any copy of `super-shell-mcp` already installed in the current project or a parent directory before it fetches one from npm, so you may get an old version. Put the version in the specifier, `npx -y super-shell-mcp@3` (or `@latest`), to be sure you run 3.x.
 
 ### Manual install
 
