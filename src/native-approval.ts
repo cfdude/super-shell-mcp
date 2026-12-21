@@ -502,6 +502,13 @@ export interface DialogLockHandle {
    * that dialog may still be on screen, even if this server dies.
    */
   setHelper?(helperPid: number): void;
+  /**
+   * When the last dialog of any server sharing this lock closed, as recorded by
+   * recordClose; undefined if none was recorded or it cannot be read.
+   */
+  lastClosedAt?: number;
+  /** Record, for every server sharing the lock, when this holder's dialog closed. */
+  recordClose?(at: number): void;
 }
 
 /** One super-shell approval dialog per user on screen at a time, across processes. */
@@ -532,6 +539,8 @@ export interface DialogLockOptions {
 }
 
 const LOCK_FILE = 'dialog.lock';
+/** Beside the lock: when the last dialog closed, so the settle delay holds across servers. */
+const CLOSED_FILE = 'last-dialog-closed';
 /** A lock file whose pid cannot be read yet is held for this long before it counts as stale. */
 const UNREADABLE_LOCK_STALE_MS = 5000;
 /**
@@ -727,6 +736,39 @@ export function createDialogLock(options: DialogLockOptions = {}): DialogLock {
         (Date.now() - holder.mtimeMs > MAX_LOCK_HOLD_MS ||
           (!isAlive(holder.pid) && (holder.helper === null || !isAlive(holder.helper))));
 
+  const closedFile = path.join(dir, CLOSED_FILE);
+
+  /** The recorded close time, or undefined if there is none or it is not a plain number. */
+  const readClosedAt = (): number | undefined => {
+    try {
+      if (!lstatSync(closedFile).isFile()) return undefined;
+      const raw = readFileSync(closedFile, 'utf8').trim();
+      return /^\d{1,16}$/.test(raw) ? Number(raw) : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
+  /** Write the close time to a temporary file, then rename it into place (atomic). */
+  const writeClosedAt = (at: number) => {
+    const tmp = path.join(dir, `${CLOSED_FILE}.${pid}.${randomBytes(6).toString('hex')}`);
+    try {
+      const fd = openSync(tmp, 'wx', 0o600);
+      try {
+        writeSync(fd, String(Math.floor(at)));
+      } finally {
+        closeSync(fd);
+      }
+      renameSync(tmp, closedFile);
+    } catch {
+      try {
+        unlinkSync(tmp);
+      } catch {
+        /* never created */
+      }
+    }
+  };
+
   /** Rewrite our own lock file (and only it, by inode) as `pid helperPid`. */
   const writeHelper = (ino: number, helperPid: number) => {
     let fd: number;
@@ -770,6 +812,10 @@ export function createDialogLock(options: DialogLockOptions = {}): DialogLock {
           let released = false;
           return {
             waited,
+            lastClosedAt: readClosedAt(),
+            recordClose: (at: number) => {
+              if (!released) writeClosedAt(at);
+            },
             release: () => {
               if (released) return;
               released = true;
@@ -844,10 +890,10 @@ function clockTime(ms: number): string {
  * Resolves true only on an explicit Approve. Dialogs are shown one at a time, and only one
  * super-shell dialog per user across processes (a lock file); each request's timeout
  * starts when its dialog is shown. Against approval fatigue: after a dialog closes, the
- * next waits DIALOG_SETTLE_MS (also after waiting for another process's dialog); a
- * request identical to one waiting or on screen is refused; and after 3 dialogs denied
- * or left unanswered within 5 minutes, native approval is refused for 5 minutes. An
- * oversized message or a helper that fails its trust check rejects, which refuses the
+ * next waits DIALOG_SETTLE_MS, whichever server showed it (the close time is recorded
+ * beside the lock); a request identical to one waiting or on screen is refused; and
+ * after 3 dialogs denied or left unanswered within 5 minutes, native approval is refused
+ * for 5 minutes. An oversized message or a helper that fails its trust check rejects, which refuses the
  * command with that reason.
  *
  * When the request's signal aborts (the client cancelled or timed out the call), the
@@ -935,8 +981,14 @@ export function createNativeApprover(options: NativeApproverOptions = {}): Appro
     if (!handle) return cancelled();
     let outcome: HelperOutcome;
     try {
-      // Another process's dialog just closed: settle after it too.
-      if (handle.waited && settleMs > 0 && !(await sleep(settleMs, signal))) return cancelled();
+      // Settle after another server's dialog too: a full delay after waiting for one, and
+      // otherwise whatever remains since the last close any server recorded. Clamped to
+      // settleMs, so a close time in the future can never stretch it.
+      let settle = handle.waited ? settleMs : 0;
+      if (handle.lastClosedAt !== undefined) {
+        settle = Math.max(settle, Math.min(settleMs, handle.lastClosedAt + settleMs - now()));
+      }
+      if (settleMs > 0 && settle > 0 && !(await sleep(settle, signal))) return cancelled();
       sequence += 1;
       const invocation = invocationFor(message, dialogTitle(sequence, clientName()));
       invocation.program = program;
@@ -950,6 +1002,7 @@ export function createNativeApprover(options: NativeApproverOptions = {}): Appro
         return false;
       } finally {
         lastClosedAt = now();
+        handle.recordClose?.(lastClosedAt);
       }
     } finally {
       handle.release();

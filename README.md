@@ -164,7 +164,7 @@ Once the server has asked, that answer stands. A declined prompt never falls thr
 
 **Limits on the dialog:**
 
-- Only one super-shell-mcp dialog is on screen at a time, even across several servers, and the next one waits 1.5 seconds after the last closes.
+- Only one super-shell-mcp dialog is on screen at a time, even across several servers, and the next one waits 1.5 seconds after the last closes, whichever server showed it.
 - A request identical to one already waiting is refused.
 - After 3 denied or unanswered dialogs within 5 minutes, the dialog is refused for 5 minutes.
 - A prompt over 8000 characters is refused, not cut off. The dialog can't scroll, so it also refuses anything over 1500 characters or 30 lines, or any single argument over 300 characters as shown.

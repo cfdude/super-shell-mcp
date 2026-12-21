@@ -1520,6 +1520,54 @@ describe('cross-process dialog lock', () => {
     expect(existsSync(join(dir, LOCK_FILE))).toBe(false);
   });
 
+  test('the settle delay holds across servers even when the next one never waited for the lock', async () => {
+    const dir = lockDir();
+    let clock = 10_000;
+    const now = () => clock;
+    const sleeps = [];
+    const sleep = async (ms) => (sleeps.push(ms), true);
+    const runA = manualRunner();
+    const runB = manualRunner();
+    const make = (run, pid) =>
+      createNativeApprover({
+        platform: 'darwin', env: {}, run, verifyHelper: verify, now, sleep,
+        lock: createDialogLock({ dir, pollMs: 5, pid, isAlive: () => true, now }),
+      });
+    const a = make(runA, 9201)(request);
+    await tick();
+    clock = 11_000;
+    runA.shown[0].resolve(ok(MAC_YES));
+    await expect(a).resolves.toBe(true);
+    // Server B asks 500 ms after A's dialog closed; the lock is free, so B never waited.
+    clock = 11_500;
+    const b = make(runB, 9202)(request);
+    await tick();
+    expect(sleeps).toEqual([1000]);
+    expect(runB.shown).toHaveLength(1);
+    runB.shown[0].resolve(DENY);
+    await expect(b).resolves.toBe(false);
+  });
+
+  test('a shared close time in the future or unreadable never stretches the settle delay', async () => {
+    const dir = lockDir();
+    mkdirSync(dir, { mode: 0o700 });
+    const sleeps = [];
+    const sleep = async (ms) => (sleeps.push(ms), true);
+    const run = async () => ok(MAC_YES);
+    const make = () =>
+      createNativeApprover({
+        platform: 'darwin', env: {}, run, verifyHelper: verify, sleep, now: () => 5_000,
+        lock: createDialogLock({ dir, pollMs: 5, pid: 9301, isAlive: () => true }),
+      });
+    writeFileSync(join(dir, 'last-dialog-closed'), String(5_000 + 1e9), { mode: 0o600 });
+    await expect(make()(request)).resolves.toBe(true);
+    expect(sleeps).toEqual([1500]);
+    sleeps.length = 0;
+    writeFileSync(join(dir, 'last-dialog-closed'), 'not a time', { mode: 0o600 });
+    await expect(make()(request)).resolves.toBe(true);
+    expect(sleeps).toEqual([]);
+  });
+
   test('the lock is released when the helper fails or the call is cancelled', async () => {
     const dir = lockDir();
     const lock = createDialogLock({ dir, pollMs: 5, pid: 9100, isAlive: () => true });
