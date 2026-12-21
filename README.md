@@ -37,7 +37,7 @@ To update an installed extension, the new `.mcpb` must have a higher version num
 
 ### npx
 
-The package is on npm as [`super-shell-mcp`](https://www.npmjs.com/package/super-shell-mcp). With npx there's nothing to clone or build; your MCP client runs it with `npx -y super-shell-mcp`, as shown in [Client configuration](#client-configuration). Without a version, npx runs any copy of `super-shell-mcp` already installed in the current project or a parent directory before it fetches one from npm, so you may get an old version. Put the version in the specifier, `npx -y super-shell-mcp@3` (or `@latest`), to be sure you run 3.x.
+The package is on npm as [`super-shell-mcp`](https://www.npmjs.com/package/super-shell-mcp). With npx there's nothing to clone or build; your MCP client runs it with `npx -y super-shell-mcp@3`, as shown in [Client configuration](#client-configuration). Without a version, npx runs any copy of `super-shell-mcp` already installed in the current project or a parent directory before it fetches one from npm, so you may get an old version. Put the version in the specifier, `npx -y super-shell-mcp@3` (or `@latest`), to be sure you run 3.x.
 
 ### Manual install
 
@@ -69,7 +69,7 @@ Using npx:
   "mcpServers": {
     "super-shell": {
       "command": "npx",
-      "args": ["-y", "super-shell-mcp"]
+      "args": ["-y", "super-shell-mcp@3"]
     }
   }
 }
@@ -104,7 +104,7 @@ On Windows, backslashes in JSON must be doubled:
 For Claude Code:
 
 ```bash
-claude mcp add super-shell -- npx -y super-shell-mcp
+claude mcp add super-shell -- npx -y super-shell-mcp@3
 ```
 
 Other clients, such as Roo Code and Cline, use the same `command` and `args`. A client setting like `alwaysAllow` only controls whether the client asks before calling a tool. It's separate from the server's own approval step, which still applies (see [Approval](#approval)).
