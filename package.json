@@ -1,6 +1,6 @@
 {
   "name": "super-shell-mcp",
-  "version": "3.0.0",
+  "version": "3.0.1",
   "description": "Run allowlisted commands without a shell, with human approval for risky ones",
   "mcpName": "io.github.cfdude/super-shell-mcp",
   "type": "module",

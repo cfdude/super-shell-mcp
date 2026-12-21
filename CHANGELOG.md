@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.1] - 2026-12-20
+
+Fixes from the review of the 3.0.0 merge. No change to the command policy.
+
+### Fixed
+- Native approval dialogs across several servers:
+  - A stale screen lock is now recovered by an atomic rename, so two waiting servers can no longer each remove the other's new lock and show two dialogs at once.
+  - The lock stays held while a killed server's dialog helper is still running, so a new dialog doesn't appear beside a dead request's dialog.
+  - The 1.5-second pause between dialogs now holds across servers, not only within one.
+- A Windows `SystemRoot` with a path component ending in a dot or a space (for example `C:\.. `) now falls back to `C:\Windows` instead of being accepted.
+- README: `npx -y super-shell-mcp` without a version runs any copy already installed nearby, so the examples now pin `super-shell-mcp@3`.
+
+### Changed
+- CI checks run on Node 22, which ESLint 10 requires. When a version is already on npm, the release workflow skips publishing only if the published package matches the release build and carries the `latest` tag.
+- Optional additions to the exported native-approval API, for tests and tooling: `beforeStaleRemove` on `DialogLockOptions`; `setHelper`, `lastClosedAt` and `recordClose` on `DialogLockHandle`; and an `onSpawn` hook for `runHelper`. Existing callers are unaffected.
+
 ## [3.0.0] - 2026-12-20
 
 This is a breaking security release. Upgrade from any 2.x version.

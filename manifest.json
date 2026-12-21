@@ -1,7 +1,7 @@
 {
   "manifest_version": "0.3",
   "name": "super-shell-mcp",
-  "version": "3.0.0",
+  "version": "3.0.1",
   "description": "Run allowlisted commands across platforms without a shell, with human approval for risky commands via the client's prompt or a native system dialog",
   "long_description": "An MCP server for running a fixed, immutable set of commands on Windows, macOS, and Linux. Programs run directly with no shell, only with allowlisted arguments, and only from trusted system directories. Commands that can change or reveal files require human approval, through the client's approval prompt or, where the client has none (for example Claude Desktop), a native system dialog on macOS and Windows.",
   "author": {

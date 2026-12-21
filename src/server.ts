@@ -24,7 +24,7 @@ import {
 import { detectPlatform } from './utils/platform-utils.js';
 import { getLogger } from './utils/logger.js';
 
-const VERSION = '3.0.0';
+const VERSION = '3.0.1';
 
 // In ESM, __dirname is not available directly, so we create it
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
