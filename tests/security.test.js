@@ -977,10 +977,9 @@ describe('children never outlive the server', () => {
     return { client, transport, wcPid, call };
   }
 
-  test.each(['SIGTERM', 'SIGINT', 'SIGHUP'])(
+  ptest.each(['SIGTERM', 'SIGINT', 'SIGHUP'])(
     'the running child is killed when the server receives %s',
     async (signal) => {
-      if (!POSIX) return;
       const { client, transport, wcPid, call } = await startLongWc();
       try {
         expect(wcPid).toBeTruthy();
