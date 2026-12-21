@@ -14,7 +14,7 @@ Fixes from the review of the 3.0.0 merge. No change to the command policy.
   - A stale screen lock is now recovered by an atomic rename, so two waiting servers can no longer each remove the other's new lock and show two dialogs at once.
   - The lock stays held while a killed server's dialog helper is still running, so a new dialog doesn't appear beside a dead request's dialog.
   - The 1.5-second pause between dialogs now holds across servers, not only within one.
-  - Recording the dialog helper's pid can no longer leave the lock empty, and a dialog whose pid can't be recorded is closed and refused. A lock older than any dialog can last is stale whatever its pids, and a lock naming this server's own pid that it doesn't hold is taken over at once, so a reused pid can't block approvals.
+  - Recording the dialog helper's pid can no longer leave the lock empty, and a dialog whose pid can't be recorded is closed and refused. A lock older than any dialog can last is stale whatever its pids, and a lock naming this server's own pid that it doesn't hold is taken over at once, so a reused pid can't block approvals. Each lock now carries a random token unique to its acquisition, and only that token, never the inode number (which Linux reuses at once), proves a lock is this server's.
 - A Windows `SystemRoot` with a path component ending in a dot or a space (for example `C:\.. `) now falls back to `C:\Windows` instead of being accepted.
 - README: `npx -y super-shell-mcp` without a version runs any copy already installed nearby, so the examples now pin `super-shell-mcp@3`.
 

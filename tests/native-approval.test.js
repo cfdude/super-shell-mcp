@@ -1311,6 +1311,8 @@ describe('cross-process dialog lock', () => {
     return join(d, 'locks');
   };
   const LOCK_FILE = 'dialog.lock';
+  /** Lock content: the pid, this acquisition's token, then the helper pid if recorded. */
+  const holds = (pid, helper) => new RegExp(`^${pid} t[0-9a-f]{32}${helper === undefined ? '' : ` ${helper}`}$`);
   const lockAt = (dir, extra = {}) => createDialogLock({ dir, pollMs: 5, ...extra });
   const deadPid = () => {
     const child = spawnSync(process.execPath, ['-e', '0']);
@@ -1331,7 +1333,7 @@ describe('cross-process dialog lock', () => {
     expect(statSync(dir).mode & 0o777).toBe(0o700);
     const file = join(dir, LOCK_FILE);
     expect(statSync(file).mode & 0o777).toBe(0o600);
-    expect(readFileSync(file, 'utf8')).toBe('4242');
+    expect(readFileSync(file, 'utf8')).toMatch(holds(4242));
     handle.release();
     expect(existsSync(file)).toBe(false);
   });
@@ -1343,7 +1345,7 @@ describe('cross-process dialog lock', () => {
     utimesSync(join(dir, LOCK_FILE), old, old);
     const got = await lockAt(dir, { pid: 7008, isAlive: () => true }).acquire({ timeoutMs: 1000 });
     expect(got).not.toBeNull();
-    expect(readFileSync(join(dir, LOCK_FILE), 'utf8')).toBe('7008');
+    expect(readFileSync(join(dir, LOCK_FILE), 'utf8')).toMatch(holds(7008));
     got.release();
     held.release();
   });
@@ -1360,7 +1362,7 @@ describe('cross-process dialog lock', () => {
     first.release();
     await second;
     expect(got.waited).toBe(true);
-    expect(readFileSync(join(dir, LOCK_FILE), 'utf8')).toBe('1002');
+    expect(readFileSync(join(dir, LOCK_FILE), 'utf8')).toMatch(holds(1002));
     got.release();
   });
 
@@ -1370,7 +1372,7 @@ describe('cross-process dialog lock', () => {
     const dead = deadPid();
     writeFileSync(join(dir, LOCK_FILE), String(dead), { mode: 0o600 });
     const handle = await lockAt(dir, { pid: 2002 }).acquire({ timeoutMs: 1000 });
-    expect(readFileSync(join(dir, LOCK_FILE), 'utf8')).toBe('2002');
+    expect(readFileSync(join(dir, LOCK_FILE), 'utf8')).toMatch(holds(2002));
     handle.release();
   });
 
@@ -1398,7 +1400,7 @@ describe('cross-process dialog lock', () => {
     expect(raced).toBe(true);
     const handleA = await first;
     expect(handleA).not.toBeNull();
-    expect(readFileSync(join(dir, LOCK_FILE), 'utf8')).toBe('4001');
+    expect(readFileSync(join(dir, LOCK_FILE), 'utf8')).toMatch(holds(4001));
     expect(readdirSync(dir)).toEqual([LOCK_FILE]);
     handleA.release();
     expect(readdirSync(dir)).toEqual([]);
@@ -1416,7 +1418,7 @@ describe('cross-process dialog lock', () => {
     // Once the helper is gone too, the lock is stale.
     const bothGone = lockAt(dir, { pid: 7200, isAlive: () => false });
     const handle = await bothGone.acquire({ timeoutMs: 1000 });
-    expect(readFileSync(file, 'utf8')).toBe('7200');
+    expect(readFileSync(file, 'utf8')).toMatch(holds(7200));
     handle.release();
     expect(existsSync(file)).toBe(false);
   });
@@ -1425,7 +1427,7 @@ describe('cross-process dialog lock', () => {
     const dir = lockDir();
     const handle = await lockAt(dir, { pid: 7300, isAlive: () => true }).acquire({ timeoutMs: 1000 });
     handle.setHelper(7301);
-    expect(readFileSync(join(dir, LOCK_FILE), 'utf8')).toBe('7300 7301');
+    expect(readFileSync(join(dir, LOCK_FILE), 'utf8')).toMatch(holds(7300, 7301));
     handle.release();
     expect(existsSync(join(dir, LOCK_FILE))).toBe(false);
   });
@@ -1439,7 +1441,7 @@ describe('cross-process dialog lock', () => {
       chmodSync(dir, 0o500);
       try {
         expect(() => handle.setHelper(7351)).toThrow(/could not record/);
-        expect(readFileSync(join(dir, LOCK_FILE), 'utf8')).toBe('7350');
+        expect(readFileSync(join(dir, LOCK_FILE), 'utf8')).toMatch(holds(7350));
       } finally {
         chmodSync(dir, 0o700);
       }
@@ -1447,6 +1449,20 @@ describe('cross-process dialog lock', () => {
       expect(existsSync(join(dir, LOCK_FILE))).toBe(false);
     }
   );
+
+  test('a lock rewritten in place with another token is not ours, though its inode and pid are', async () => {
+    const dir = lockDir();
+    const handle = await lockAt(dir, { pid: 7380, isAlive: () => true }).acquire({ timeoutMs: 1000 });
+    const file = join(dir, LOCK_FILE);
+    const before = statSync(file).ino;
+    const foreign = `7380 t${'0'.repeat(32)}`;
+    writeFileSync(file, foreign); // same file, so same inode on every OS
+    expect(statSync(file).ino).toBe(before);
+    expect(() => handle.setHelper(7381)).toThrow(/could not record/);
+    expect(readFileSync(file, 'utf8')).toBe(foreign);
+    handle.release();
+    expect(readFileSync(file, 'utf8')).toBe(foreign);
+  });
 
   test('a helper pid is not recorded into a lock that is no longer ours', async () => {
     const dir = lockDir();
@@ -1470,6 +1486,18 @@ describe('cross-process dialog lock', () => {
     handle.release();
   });
 
+  test('a lock naming this pid with a token this process never issued is stale, even while it holds another', async () => {
+    const dir = lockDir();
+    const file = join(dir, LOCK_FILE);
+    const held = await lockAt(dir, { pid: 7800, isAlive: () => true }).acquire({ timeoutMs: 1000 });
+    writeFileSync(file, `7800 t${'1'.repeat(32)}`);
+    const handle = await lockAt(dir, { pid: 7800, isAlive: () => true }).acquire({ timeoutMs: 1000 });
+    expect(readFileSync(file, 'utf8')).toMatch(holds(7800));
+    expect(readFileSync(file, 'utf8')).not.toBe(`7800 t${'1'.repeat(32)}`);
+    handle.release();
+    held.release();
+  });
+
   test('a lock this process does hold is not taken by another approver in the same process', async () => {
     const dir = lockDir();
     const held = await lockAt(dir, { pid: 7600, isAlive: () => true }).acquire({ timeoutMs: 1000 });
@@ -1487,7 +1515,7 @@ describe('cross-process dialog lock', () => {
     const old = (Date.now() - MAX_LOCK_HOLD_MS - 1000) / 1000;
     utimesSync(file, old, old);
     const handle = await lockAt(dir, { pid: 7700, isAlive: () => true }).acquire({ timeoutMs: 1000 });
-    expect(readFileSync(file, 'utf8')).toBe('7700');
+    expect(readFileSync(file, 'utf8')).toMatch(holds(7700));
     handle.release();
     held.release();
   });
@@ -1503,7 +1531,7 @@ describe('cross-process dialog lock', () => {
     };
     const approve = createNativeApprover({ platform: 'darwin', env: {}, settleMs: 0, lock, run, verifyHelper: verify });
     await expect(approve(request)).resolves.toBe(true);
-    expect(during).toBe('7400 7401');
+    expect(during).toMatch(holds(7400, 7401));
     expect(existsSync(join(dir, LOCK_FILE))).toBe(false);
   });
 
@@ -1518,7 +1546,7 @@ describe('cross-process dialog lock', () => {
     const old = new Date(Date.now() - 60000);
     utimesSync(file, old, old);
     const handle = await lockAt(dir, { pid: 3003 }).acquire({ timeoutMs: 1000 });
-    expect(readFileSync(file, 'utf8')).toBe('3003');
+    expect(readFileSync(file, 'utf8')).toMatch(holds(3003));
     handle.release();
   });
 
@@ -1576,7 +1604,7 @@ describe('cross-process dialog lock', () => {
     const dir = lockDir();
     const lock = lockAt(dir, { platform: 'win32', getuid: () => -1, pid: 8008, isAlive: () => true });
     const handle = await lock.acquire({ timeoutMs: 1000 });
-    expect(readFileSync(join(dir, LOCK_FILE), 'utf8')).toBe('8008');
+    expect(readFileSync(join(dir, LOCK_FILE), 'utf8')).toMatch(holds(8008));
     handle.release();
   });
 

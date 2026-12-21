@@ -11,7 +11,6 @@ import { spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from 'child_
 import { randomBytes } from 'crypto';
 import {
   closeSync,
-  fstatSync,
   linkSync,
   lstatSync,
   mkdirSync,
@@ -574,26 +573,43 @@ function defaultIsAlive(pid: number): boolean {
 }
 
 /** Lock files still held by this process, released if it exits without releasing them. */
-const heldLocks = new Map<string, number>();
+const heldLocks = new Map<string, string>();
 let lockExitHookInstalled = false;
 
-/**
- * Parse a lock file: the holder's pid, then optionally a space and its dialog helper's
- * pid. Null pids when it is anything else (for example, still being written).
- */
-function parseLock(raw: string): { pid: number | null; helper: number | null } {
-  const m = /^(\d+)(?: (\d+))?$/.exec(raw.trim());
-  if (!m) return { pid: null, helper: null };
-  return { pid: Number(m[1]), helper: m[2] === undefined ? null : Number(m[2]) };
+/** A fresh, unguessable token for one acquisition: `t` and 32 hex digits. */
+function newLockToken(): string {
+  return `t${randomBytes(16).toString('hex')}`;
 }
 
-function releaseFile(file: string, pid: number, ino: number): void {
-  heldLocks.delete(file);
+/**
+ * Parse a lock file: `pid token`, then optionally a space and the dialog helper's pid.
+ * The token, unique to one acquisition, is what proves a lock is ours: an inode number
+ * proves nothing, because Linux reuses a freed inode number at once. The earlier format,
+ * `pid` or `pid helperPid`, parses with a null token, so it is never ours, though its
+ * pids still count for staleness. Anything else parses as all null.
+ */
+function parseLock(raw: string): { pid: number | null; token: string | null; helper: number | null } {
+  const text = raw.trim();
+  const m = /^(\d+) (t[0-9a-f]{32})(?: (\d+))?$/.exec(text);
+  if (m) return { pid: Number(m[1]), token: m[2], helper: m[3] === undefined ? null : Number(m[3]) };
+  const old = /^(\d+)(?: (\d+))?$/.exec(text);
+  if (old) return { pid: Number(old[1]), token: null, helper: old[2] === undefined ? null : Number(old[2]) };
+  return { pid: null, token: null, helper: null };
+}
+
+/** Whether the lock file holds this token (a regular file, read without following links). */
+function lockHasToken(file: string, token: string): boolean {
   try {
-    const st = lstatSync(file);
-    if (st.isFile() && st.ino === ino && parseLock(readFileSync(file, 'utf8')).pid === pid) {
-      unlinkSync(file);
-    }
+    return lstatSync(file).isFile() && parseLock(readFileSync(file, 'utf8')).token === token;
+  } catch {
+    return false;
+  }
+}
+
+function releaseFile(file: string, token: string): void {
+  if (heldLocks.get(file) === token) heldLocks.delete(file);
+  try {
+    if (lockHasToken(file, token)) unlinkSync(file);
   } catch {
     /* already gone */
   }
@@ -603,14 +619,15 @@ function releaseFile(file: string, pid: number, ino: number): void {
  * An O_EXCL lock file in a per-user directory under the temp directory. The directory is
  * created 0700 and must be a real directory (not a symbolic link), owned by this user
  * (except on Windows), and not writable by others. The file is created exclusively, mode
- * 0600, and holds the holder's pid, then its dialog helper's pid once the helper starts.
+ * 0600, and holds the holder's pid and a token unique to this acquisition (which alone
+ * proves the lock is ours), then its dialog helper's pid once the helper starts.
  * It is stale once both are gone (ESRCH), or once it is older than MAX_LOCK_HOLD_MS.
  *
  * A stale file is never unlinked by name, because unlink acts on whatever file has the
  * name by then, which may be a fresh lock another waiter just created. It is renamed to
  * a unique tombstone instead (rename is atomic, so only one waiter moves any given
  * file), and the tombstone is deleted only if it is the very file judged stale (same
- * inode and content). Otherwise it is someone's fresh lock, and is linked back under
+ * content, which includes that acquisition's token). Otherwise it is someone's fresh lock, and is linked back under
  * the lock name, which fails rather than overwrite a lock created in between. One race
  * remains: if a third waiter creates a lock in the instant the name is empty, the moved
  * lock cannot go back, and two holders can each show a dialog.
@@ -647,8 +664,8 @@ export function createDialogLock(options: DialogLockOptions = {}): DialogLock {
     }
   };
 
-  /** Create the lock file exclusively. Its inode on success, null if it already exists. */
-  const tryCreate = (): number | null => {
+  /** Create the lock file exclusively. Its token on success, null if it already exists. */
+  const tryCreate = (): string | null => {
     let fd: number;
     try {
       fd = openSync(file, 'wx', 0o600);
@@ -656,9 +673,10 @@ export function createDialogLock(options: DialogLockOptions = {}): DialogLock {
       if ((error as { code?: string }).code === 'EEXIST') return null;
       return refuse(`file ${file} could not be created (${(error as Error).message})`);
     }
+    const token = newLockToken();
     try {
-      writeSync(fd, String(pid));
-      return fstatSync(fd).ino;
+      writeSync(fd, `${pid} ${token}`);
+      return token;
     } finally {
       closeSync(fd);
     }
@@ -667,8 +685,8 @@ export function createDialogLock(options: DialogLockOptions = {}): DialogLock {
   /** Who holds the lock: null if the file vanished meanwhile. */
   const readHolder = (): {
     pid: number | null;
+    token: string | null;
     helper: number | null;
-    ino: number;
     mtimeMs: number;
     raw: string;
   } | null => {
@@ -685,11 +703,11 @@ export function createDialogLock(options: DialogLockOptions = {}): DialogLock {
     } catch {
       return null;
     }
-    return { ...parseLock(raw), ino: st.ino, mtimeMs: st.mtimeMs, raw };
+    return { ...parseLock(raw), mtimeMs: st.mtimeMs, raw };
   };
 
   /** Remove the file judged stale, and only that file; see the doc comment above. */
-  const removeStale = (holder: { ino: number; raw: string }) => {
+  const removeStale = (holder: { raw: string }) => {
     const tomb = path.join(dir, `${LOCK_FILE}.stale.${pid}.${randomBytes(6).toString('hex')}`);
     options.beforeStaleRemove?.();
     try {
@@ -699,8 +717,8 @@ export function createDialogLock(options: DialogLockOptions = {}): DialogLock {
     }
     let same = false;
     try {
-      const st = lstatSync(tomb);
-      same = st.isFile() && st.ino === holder.ino && readFileSync(tomb, 'utf8') === holder.raw;
+      // Content, not inode: it carries the token of the acquisition judged stale.
+      same = lstatSync(tomb).isFile() && readFileSync(tomb, 'utf8') === holder.raw;
     } catch {
       /* unreadable: treat as not the same file */
     }
@@ -737,11 +755,16 @@ export function createDialogLock(options: DialogLockOptions = {}): DialogLock {
   // The age bound applies whatever the pids look like, since either may have been reused.
   // A lock naming this process's own pid that this process does not hold was left by a
   // dead server whose pid this one now has.
-  const isStale = (holder: { pid: number | null; helper: number | null; mtimeMs: number }) => {
+  const isStale = (holder: {
+    pid: number | null;
+    token: string | null;
+    helper: number | null;
+    mtimeMs: number;
+  }) => {
     const age = Date.now() - holder.mtimeMs;
     if (holder.pid === null) return age > UNREADABLE_LOCK_STALE_MS;
     if (age > MAX_LOCK_HOLD_MS) return true;
-    if (holder.pid === pid) return heldLocks.get(file) !== pid;
+    if (holder.pid === pid) return holder.token === null || heldLocks.get(file) !== holder.token;
     return !isAlive(holder.pid) && (holder.helper === null || !isAlive(holder.helper));
   };
 
@@ -779,21 +802,19 @@ export function createDialogLock(options: DialogLockOptions = {}): DialogLock {
   };
 
   /**
-   * Replace our own lock file (only while it is still ours, by inode) with one holding
-   * `pid helperPid`: written in full to a temporary file, then renamed over the lock, so
-   * the lock is never empty or half written. Returns the new lock file's inode.
+   * Replace our own lock file (only while it still holds our token) with one holding
+   * `pid token helperPid`: written in full to a temporary file, then renamed over the
+   * lock, so the lock is never empty or half written.
    */
-  const writeHelper = (ino: number, helperPid: number): number => {
+  const writeHelper = (token: string, helperPid: number): void => {
     const failed = (why: string): never => {
       throw new DialogLockError(`Refusing approval: could not record the dialog helper in the lock (${why}).`);
     };
     const tmp = path.join(dir, `${LOCK_FILE}.new.${pid}.${randomBytes(6).toString('hex')}`);
-    let newIno: number;
     try {
       const fd = openSync(tmp, 'wx', 0o600);
       try {
-        writeSync(fd, `${pid} ${helperPid}`);
-        newIno = fstatSync(fd).ino;
+        writeSync(fd, `${pid} ${token} ${helperPid}`);
       } finally {
         closeSync(fd);
       }
@@ -801,10 +822,8 @@ export function createDialogLock(options: DialogLockOptions = {}): DialogLock {
       return failed((error as Error).message);
     }
     try {
-      const st = lstatSync(file);
-      if (!st.isFile() || st.ino !== ino) failed('the lock is no longer held by this server');
+      if (!lockHasToken(file, token)) failed('the lock is no longer held by this server');
       renameSync(tmp, file);
-      return newIno;
     } catch (error) {
       try {
         unlinkSync(tmp);
@@ -823,16 +842,15 @@ export function createDialogLock(options: DialogLockOptions = {}): DialogLock {
       for (;;) {
         if (signal?.aborted) return null;
         checkDir();
-        const created = tryCreate();
-        if (created !== null) {
-          let ino: number = created;
-          heldLocks.set(file, pid);
+        const token = tryCreate();
+        if (token !== null) {
+          heldLocks.set(file, token);
           if (!lockExitHookInstalled) {
             lockExitHookInstalled = true;
             process.on('exit', () => {
-              for (const [f, p] of heldLocks) {
+              for (const [f, t] of heldLocks) {
                 try {
-                  if (parseLock(readFileSync(f, 'utf8')).pid === p) unlinkSync(f);
+                  if (lockHasToken(f, t)) unlinkSync(f);
                 } catch {
                   /* already gone */
                 }
@@ -849,11 +867,11 @@ export function createDialogLock(options: DialogLockOptions = {}): DialogLock {
             release: () => {
               if (released) return;
               released = true;
-              releaseFile(file, pid, ino);
+              releaseFile(file, token);
             },
             setHelper: (helperPid: number) => {
               if (released) return;
-              ino = writeHelper(ino, helperPid);
+              writeHelper(token, helperPid);
             },
           };
         }
