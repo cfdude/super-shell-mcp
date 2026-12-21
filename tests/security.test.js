@@ -36,6 +36,7 @@ import {
   defaultCommands,
 } from '../build/policy.js';
 import {
+  CommandExecutionError,
   CommandService,
   CommandSecurityLevel,
   buildChildEnv,
@@ -399,6 +400,15 @@ describe('argument allowlists: anything not allowed is refused, never sent to ap
     const svc = new CommandService({ approver: recordingApprover(true) });
     const r = await svc.executeCommand('grep', ['--', '-f', f]);
     expect(r.stdout.trim()).toBe('-f two');
+  });
+
+  ptest('-- ends option parsing: a disallowed flag after it reaches the program as a file name', async () => {
+    const svc = new CommandService();
+    expectRefused(await outcome(svc.executeCommand('ls', ['-d', '-R'])), /-R/);
+    // ls must see "-R" as an operand, not recurse: no such file, so it exits non-zero.
+    const after = await outcome(svc.executeCommand('ls', ['-d', '--', '-R']));
+    expect(after.error).toBeInstanceOf(CommandExecutionError);
+    expect(after.error.stderr).toMatch(/-R.*No such file/);
   });
 
   ptest('no disallowed letter passes in any position, for every default command', async () => {
