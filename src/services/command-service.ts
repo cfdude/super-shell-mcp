@@ -269,6 +269,8 @@ export function runChild(options: RunChildOptions): Promise<CommandResult> {
       );
       return;
     }
+    // No shell: `program` is an absolute path the resolver verified in a trusted directory.
+    // nosemgrep: javascript.lang.security.detect-child-process.detect-child-process
     const child = spawn(program, [...args], childSpawnOptions(command, cwd, env));
     track(child);
 

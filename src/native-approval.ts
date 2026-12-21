@@ -305,6 +305,8 @@ export interface HelperDeps {
 }
 
 const defaultDeps: HelperDeps = {
+  // No shell: `program` is a fixed system path (osascript, or powershell.exe in System32).
+  // nosemgrep: javascript.lang.security.detect-child-process.detect-child-process
   spawn: (program, args, options) => nodeSpawn(program, args, options),
   track,
   stop: (child) => stopChild(child),
