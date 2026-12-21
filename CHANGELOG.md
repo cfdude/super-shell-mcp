@@ -5,6 +5,66 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.1] - 2026-12-20
+
+Fixes from the review of the 3.0.0 merge. No change to the command policy.
+
+### Fixed
+- Native approval dialogs across several servers:
+  - A stale screen lock is now recovered by an atomic rename, so two waiting servers can no longer each remove the other's new lock and show two dialogs at once.
+  - The lock stays held while a killed server's dialog helper is still running, so a new dialog doesn't appear beside a dead request's dialog.
+  - The 1.5-second pause between dialogs now holds across servers, not only within one.
+  - Recording the dialog helper's pid can no longer leave the lock empty, and a dialog whose pid can't be recorded is closed and refused. A lock older than any dialog can last is stale whatever its pids, and a lock naming this server's own pid that it doesn't hold is taken over once its recorded dialog helper, if any, is gone, so a reused pid can't block approvals. Each lock now carries a random token unique to its acquisition, and only that token, never the inode number (which Linux reuses at once), proves a lock is this server's.
+  - A lock file that exists but can't be read now refuses dialog approval at once, instead of being retried in a tight loop that hung the server. The lock's age and content are read from one open file. On an ordinary exit, a lock whose dialog helper may still be on screen is left for the next server instead of being removed.
+- A Windows `SystemRoot` with a path component ending in a dot or a space (for example `C:\.. `) now falls back to `C:\Windows` instead of being accepted.
+- README: `npx -y super-shell-mcp` without a version runs any copy already installed nearby, so the examples now pin `super-shell-mcp@3`.
+
+### Changed
+- CI checks run on Node 22, which ESLint 10 requires. When a version is already on npm, the release workflow skips publishing only if the published package matches the release build and carries the `latest` tag.
+- Optional additions to the exported native-approval API, for tests and tooling: `beforeStaleRemove` on `DialogLockOptions`; `setHelper`, `lastClosedAt` and `recordClose` on `DialogLockHandle`; and an `onSpawn` hook for `runHelper`. Existing callers are unaffected.
+
+## [3.0.0] - 2026-12-20
+
+This is a breaking security release. Upgrade from any 2.x version.
+
+### Security
+- **GHSA-9rq7-22jx-rx4w (high), GHSA-wfc9-5qhq-qp6m and GHSA-q933-xmwg-x5pc (medium).** A SAFE command with no argument list accepted any arguments, so `find` could run arbitrary programs without approval, `rm` included, even though `rm` is forbidden. Any argument mismatch fell back to approval instead of refusing. Commands were matched by basename, so a path to any binary named like a SAFE command ran as SAFE. Fixed by per-command argument allowlists that refuse anything not allowed, removing `find` from the defaults, and resolving bare names only in trusted system directories. Reported by bebold6133, Rickz1 and ZackaryLoevseth.
+- **GHSA-6w7v-5fp3-6725 (high), CWE-862 (missing authorization).** The model could promote a FORBIDDEN command to SAFE (`add_to_whitelist`, `update_security_level`), remove entries, and approve its own queued requests (`approve_command`). These tools are removed, and the policy is now immutable. Approval now asks the human directly: through MCP form elicitation, or on macOS and Windows, when the client has none (Claude Desktop), through a system dialog the server shows itself. Reported by de3erve.
+- **CWE-78 (OS command injection).** The opt-in shell mode passed arguments to a shell for interpretation. Shell execution is removed entirely.
+- Program resolution is hardened and re-checked after approval. Children get a constructed environment, closed stdin, a timeout and an output limit.
+- Further hardening of arguments and execution:
+  - Operands that are devices, FIFOs or sockets are refused on POSIX.
+  - `head`/`tail` refuse `+`-prefixed operands.
+  - Windows arguments refuse quotes, whitespace, embedded `/`, and UNC/device paths.
+  - POSIX children run in their own process group, which is killed on timeout, on overflow, and when the server stops.
+  - At most 4 commands run at once.
+  - Approval prompts list each argument with its length, and an oversized prompt is refused.
+
+### Breaking changes
+- Removed MCP tools: `get_whitelist`, `add_to_whitelist`, `update_security_level`, `remove_from_whitelist`, `get_pending_commands`, `approve_command`, `deny_command`.
+- `requires_approval` commands run only when a human approves them, through MCP form elicitation or, on macOS and Windows, a system dialog. Otherwise they are refused instead of queued. `SUPER_SHELL_NATIVE_APPROVAL=off` turns the dialog off.
+- Removed shell mode. The server now **refuses to start** if `SUPER_SHELL_USE_SHELL`, `SUPER_SHELL_ENABLE_SHELL`, `CUSTOM_SHELL` or `SUPER_SHELL_SHELL_PATH` is set. The `CommandService` options `shell` and `useShell` now throw.
+- `command` must be a bare name (`ls`, not `/bin/ls`).
+- Every command has an argument allowlist. A command without one accepts no arguments, and any disallowed argument is refused.
+- Default policy changes:
+  - `find` and `cd` are removed, along with the Windows cmd.exe builtins (`dir`, `type`, `cd`, `ver`, `echo`, `copy`, `move`, `rename`, `mkdir`, `rmdir`).
+  - `cat`, `head`, `tail`, `grep` and `findstr` now require approval.
+  - No default command allows recursion.
+- `CommandService` API: removed `addToWhitelist`, `removeFromWhitelist`, `updateSecurityLevel`, `getWhitelist`, `getPendingCommands`, `queueCommandForApprovalNonBlocking`, `approveCommand`, `denyCommand`, `getShell`, `isShellEnabled` and the event emitter. Added `getPolicy()`, plus the `approver`, `maxBuffer` and `trustedDirs` options.
+- A non-zero exit is reported as an error that keeps its exit code, stdout and stderr.
+
+### Added
+- Read-only `get_policy` tool. All tools now carry MCP annotations.
+- `SECURITY.md` with the reporting process and known limits.
+
+### Changed
+- Dependencies updated: `@modelcontextprotocol/sdk` 1.32, `zod` 4. `npm audit` reports no known vulnerabilities in runtime dependencies.
+- Development tooling updated: ESLint 10, Jest 30, TypeScript 6.0.
+
+### Fixed
+- The startup environment check now runs before the SDK loads: `build/index.js` is a small bootstrap that imports the server only after the check passes.
+- The test suite now runs against the compiled server. It previously ran against a hand-written mock (`jest.setup.cjs`), so it never exercised shipped code. `npm test` now builds first and runs Jest with `--experimental-vm-modules`.
+
 ## [2.0.15] - 2025-09-17
 
 ### Security

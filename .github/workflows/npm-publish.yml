@@ -38,6 +38,39 @@ jobs:
           node-version: 20
           registry-url: https://registry.npmjs.org/
       - run: npm ci
-      - run: npm publish --provenance
+      # A version published by hand (npm publish --otp) must not fail the release run.
+      - name: Check whether this version is already on npm
+        id: published
+        run: |
+          spec="$(node -p "const p=require('./package.json'); p.name+'@'+p.version")"
+          if npm view "$spec" version >/dev/null 2>&1; then
+            echo "already=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::$spec is already on npm; skipping publish."
+          else
+            echo "already=false" >> "$GITHUB_OUTPUT"
+          fi
+      # Skipping is only safe if npm already serves exactly what this release builds.
+      - name: Verify the published package matches this release
+        if: steps.published.outputs.already == 'true'
+        run: |
+          spec="$(node -p "const p=require('./package.json'); p.name+'@'+p.version")"
+          version="$(node -p "require('./package.json').version")"
+          local="$(npm pack --dry-run --json --ignore-scripts | jq -r '.[0].integrity')"
+          remote="$(npm view "$spec" dist.integrity)"
+          if [ "$local" != "$remote" ]; then
+            echo "::error::$spec on npm ($remote) differs from this release's build ($local)."
+            exit 1
+          fi
+          latest="$(npm view "${spec%@*}" dist-tags.latest)"
+          case "$version" in
+            *-*) ;;  # a prerelease need not be latest
+            *) if [ "$latest" != "$version" ]; then
+                 echo "::error::npm's latest tag is $latest, not $version."
+                 exit 1
+               fi ;;
+          esac
+          echo "::notice::$spec on npm matches this release and is tagged latest."
+      - if: steps.published.outputs.already != 'true'
+        run: npm publish --provenance
         env:
           NODE_AUTH_TOKEN: ${{secrets.NPM_TOKEN}}

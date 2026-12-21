@@ -2,67 +2,44 @@
 
 # Super Shell MCP Server
 
-[![smithery badge](https://smithery.ai/badge/@cfdude/super-shell-mcp)](https://smithery.ai/package/@cfdude/super-shell-mcp)
+An MCP (Model Context Protocol) server that runs a fixed set of commands on Windows, macOS and Linux. Programs run directly, never through a shell, and only with the arguments their policy allows. Commands that change files or print what's in them run only after a person approves them. Safe commands such as `ls` and `wc` run without approval, and they can show file names, sizes and counts for any path the server's user can reach.
 
-An MCP (Model Context Protocol) server for executing shell commands across multiple platforms (Windows, macOS, Linux). This server provides a secure way to execute shell commands with built-in whitelisting and approval mechanisms.
+> **3.0.0 is a breaking security release.** Shell execution and the tools that edited the policy or approved commands are gone, and the server won't start if a removed shell variable is still set. Versions 2.0.15 and earlier are affected by published advisories. See [Upgrading to 3.0](#upgrading-to-30) and [SECURITY.md](SECURITY.md).
 
-> 🎉 **Now available as a Claude Desktop Extension!** Install with one click using the `.dxt` package - no developer tools or configuration required.
+## Contents
 
-## Features
+- [Install](#install)
+- [Usage](#usage)
+- [Approval](#approval)
+- [Command policy](#command-policy)
+- [Environment variables](#environment-variables)
+- [Security](#security)
+- [Upgrading to 3.0](#upgrading-to-30)
+- [Troubleshooting](#troubleshooting)
+- [Logging](#logging)
+- [Development](#development)
+- [License](#license)
 
-- Execute shell commands through MCP on Windows, macOS, and Linux
-- Automatic platform detection and shell selection
-- Support for multiple shells:
-  - **Windows**: cmd.exe, PowerShell
-  - **macOS**: zsh, bash, sh
-  - **Linux**: bash, sh, zsh
-- Shell parsing disabled by default to eliminate command-injection risk, with an explicit opt-in mode for trusted workflows
-- Command whitelisting with security levels:
-  - **Safe**: Commands that can be executed without approval
-  - **Requires Approval**: Commands that need explicit approval before execution
-  - **Forbidden**: Commands that are explicitly blocked
-- Platform-specific command whitelists
-- Non-blocking approval workflow for potentially dangerous commands
-- Comprehensive logging system with file-based logs
-- Comprehensive command management tools
-- Platform information tool for diagnostics
+## Install
 
-## Installation
+### Claude Desktop extension (.mcpb)
 
-### Option 1: Claude Desktop Extension (.dxt) - Recommended
+1. Download the `.mcpb` file attached to a 3.x [GitHub release](https://github.com/cfdude/super-shell-mcp/releases). It's a release asset, not a file in this repository.
+2. In Claude Desktop, go to **Settings** > **Desktop app**, select **Manage** next to **Extensions**, and drag the file onto that page.
 
-**One-Click Installation for Claude Desktop:**
+No other configuration is needed. Claude Desktop starts the server when it launches.
 
-1. **Download** the `super-shell-mcp.dxt` file from the [latest release](https://github.com/cfdude/super-shell-mcp/releases)
-2. **Quick Install**: Double-click the `.dxt` file while Claude Desktop is open
-   
-   **OR**
-   
-   **Manual Install**: 
-   - Open Claude Desktop
-   - Go to **Settings** > **Extensions**
-   - Click **"Add Extension"**
-   - Select the downloaded `super-shell-mcp.dxt` file
+This is a Claude Desktop extension, not a Claude plugin. Don't use **Upload a plugin**: Claude chat ignores a local MCP server inside a plugin.
 
-3. **Configure** (optional): Set custom shell path if needed
-4. **Start using** - The extension is ready to use immediately!
+> ⚠️ Any `.dxt` or `.mcpb` built before 3.0.0, including the `.dxt` that used to be committed to this repository, bundles the vulnerable 2.0.x code. Remove it from Claude Desktop and install a 3.x package.
 
-✅ **Benefits of DXT Installation:**
-- No developer tools required (Node.js, Python, etc.)
-- No manual configuration files
-- Automatic dependency management
-- One-click installation and updates
-- Secure credential storage in OS keychain
+To update an installed extension, the new `.mcpb` must have a higher version number. To reinstall the same version, uninstall the extension first, then install the file again.
 
-### Option 2: Installing via Smithery
+### npx
 
-To install Super Shell MCP Server for Claude Desktop automatically via [Smithery](https://smithery.ai/package/@cfdude/super-shell-mcp):
+The package is on npm as [`super-shell-mcp`](https://www.npmjs.com/package/super-shell-mcp). With npx there's nothing to clone or build; your MCP client runs it with `npx -y super-shell-mcp@3`, as shown in [Client configuration](#client-configuration). Without a version, npx runs any copy of `super-shell-mcp` already installed in the current project or a parent directory before it fetches one from npm, so you may get an old version. Put the version in the specifier, `npx -y super-shell-mcp@3` (or `@latest`), to be sure you run 3.x.
 
-```bash
-npx -y @smithery/cli install @cfdude/super-shell-mcp --client claude
-```
-
-### Option 3: Installing Manually
+### Manual install
 
 ```bash
 # Clone the repository
@@ -76,202 +53,85 @@ npm install
 npm run build
 ```
 
+Then point your client at `build/index.js`, or start it yourself with `npm start` (or `node build/index.js`).
+
+### Client configuration
+
+Claude Desktop reads `claude_desktop_config.json`:
+
+- macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`
+- Windows: `%APPDATA%\Claude\claude_desktop_config.json`
+
+Using npx:
+
+```json
+{
+  "mcpServers": {
+    "super-shell": {
+      "command": "npx",
+      "args": ["-y", "super-shell-mcp@3"]
+    }
+  }
+}
+```
+
+Using a manual install, replace `/path/to/super-shell-mcp` with where you cloned it:
+
+```json
+{
+  "mcpServers": {
+    "super-shell": {
+      "command": "node",
+      "args": ["/path/to/super-shell-mcp/build/index.js"]
+    }
+  }
+}
+```
+
+On Windows, backslashes in JSON must be doubled:
+
+```json
+{
+  "mcpServers": {
+    "super-shell": {
+      "command": "C:\\Program Files\\nodejs\\node.exe",
+      "args": ["C:\\path\\to\\super-shell-mcp\\build\\index.js"]
+    }
+  }
+}
+```
+
+For Claude Code:
+
+```bash
+claude mcp add super-shell -- npx -y super-shell-mcp@3
+```
+
+Other clients, such as Roo Code and Cline, use the same `command` and `args`. A client setting like `alwaysAllow` only controls whether the client asks before calling a tool. It's separate from the server's own approval step, which still applies (see [Approval](#approval)).
+
 ## Usage
 
-### For Claude Desktop Extension Users (.dxt)
+The server has three tools. None of them can change the policy.
 
-If you installed using the `.dxt` extension (Option 1), **you're ready to go!** No additional configuration needed. The extension handles everything automatically:
+### `get_platform_info`
 
-- ✅ **Automatic startup** when Claude Desktop launches
-- ✅ **Platform detection** and appropriate shell selection  
-- ✅ **Built-in security** with command whitelisting and approval workflows
-- ✅ **Optional configuration** via Claude Desktop's extension settings
-
-### For Manual Installation Users
-
-If you installed manually (Option 2 or 3), you'll need to configure Claude Desktop or your MCP client:
-
-#### Starting the Server Manually
-
-```bash
-npm start
-```
-
-Or directly:
-
-```bash
-node build/index.js
-```
-
-#### Manual Configuration for MCP Clients
-
-For manual installations, both Roo Code and Claude Desktop use a similar configuration format for MCP servers:
-
-##### Using NPX (Recommended for Manual Setup)
-
-The easiest way to use Super Shell MCP is with NPX, which automatically installs and runs the package from npm without requiring manual setup. The package is available on NPM at [https://www.npmjs.com/package/super-shell-mcp](https://www.npmjs.com/package/super-shell-mcp).
-
-##### Roo Code Configuration with NPX
-
-```json
-"super-shell": {
-  "command": "npx",
-  "args": [
-    "-y",
-    "super-shell-mcp"
-  ],
-  "alwaysAllow": [],
-  "disabled": false
-}
-```
-
-##### Claude Desktop Configuration with NPX
-
-```json
-"super-shell": {
-  "command": "npx",
-  "args": [
-    "-y",
-    "super-shell-mcp"
-  ],
-  "alwaysAllow": false,
-  "disabled": false
-}
-```
-
-#### Option 2: Using Local Installation
-
-If you prefer to use a local installation, add the following to your Roo Code MCP settings configuration file (located at `~/Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-cline/settings/cline_mcp_settings.json`):
-
-```json
-"super-shell": {
-  "command": "node",
-  "args": [
-    "/path/to/super-shell-mcp/build/index.js"
-  ],
-  "alwaysAllow": [],
-  "disabled": false
-}
-```
-
-You can optionally provide a trusted shell and opt into shell parsing by setting environment variables instead of command-line flags:
-
-```json
-"super-shell": {
-  "command": "node",
-  "args": [
-    "/path/to/super-shell-mcp/build/index.js"
-  ],
-  "env": {
-    "CUSTOM_SHELL": "/usr/bin/bash",
-    "SUPER_SHELL_USE_SHELL": "true"
-  },
-  "alwaysAllow": [],
-  "disabled": false
-}
-```
-
-Windows 11 example:
-```json
-"super-shell": {
-  "command": "C:\\Program Files\\nodejs\\node.exe",
-  "args": [
-    "C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npx-cli.js",
-    "-y",
-    "super-shell-mcp",
-    "C:\\Users\\username"
-  ],
-  "env": {
-    "CUSTOM_SHELL": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
-    "SUPER_SHELL_USE_SHELL": "true"
-  },
-  "alwaysAllow": [],
-  "disabled": false
-}
-```
-
-#### Claude Desktop Configuration
-
-Add the following to your Claude Desktop configuration file (located at `~/Library/Application Support/Claude/claude_desktop_config.json`):
-
-```json
-"super-shell": {
-  "command": "node",
-  "args": [
-    "/path/to/super-shell-mcp/build/index.js"
-  ],
-  "alwaysAllow": false,
-  "disabled": false
-}
-```
-For Windows users, the configuration file is typically located at `%APPDATA%\Claude\claude_desktop_config.json`.
-
-### Platform-Specific Configuration
-
-#### Windows
-- Default shell: cmd.exe (or PowerShell if available)
-- Configuration paths:
-  - Roo Code: `%APPDATA%\Code\User\globalStorage\rooveterinaryinc.roo-cline\settings\cline_mcp_settings.json`
-  - Claude Desktop: `%APPDATA%\Claude\claude_desktop_config.json`
-- Shell path examples:
-  - cmd.exe: `C:\\Windows\\System32\\cmd.exe`
-  - PowerShell: `C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`
-  - PowerShell Core: `C:\\Program Files\\PowerShell\\7\\pwsh.exe`
-
-#### macOS
-- Default shell: /bin/zsh
-- Configuration paths:
-  - Roo Code: `~/Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-cline/settings/cline_mcp_settings.json`
-  - Claude Desktop: `~/Library/Application Support/Claude/claude_desktop_config.json`
-- Shell path examples:
-  - zsh: `/bin/zsh`
-  - bash: `/bin/bash`
-  - sh: `/bin/sh`
-
-#### Linux
-- Default shell: /bin/bash (or $SHELL environment variable)
-- Configuration paths:
-  - Roo Code: `~/.config/Code/User/globalStorage/rooveterinaryinc.roo-cline/settings/cline_mcp_settings.json`
-  - Claude Desktop: `~/.config/Claude/claude_desktop_config.json`
-- Shell path examples:
-  - bash: `/bin/bash`
-  - sh: `/bin/sh`
-  - zsh: `/usr/bin/zsh`
-
-
-### Shell Execution Modes & Environment Variables
-
-Shell parsing is **disabled by default** for security. Customise behaviour with the following environment variables:
-
-- `SUPER_SHELL_USE_SHELL`: set to `true` (or `1/yes/on`) to enable shell parsing for trusted workflows. Omit or set to `false` to keep the safer default.
-- `CUSTOM_SHELL`: optional path to the shell executable used when shell parsing is enabled.
-- `SUPER_SHELL_COMMAND_TIMEOUT`: optional override (milliseconds) for the default 30s command timeout.
-
-> ⚠️ Enabling shell parsing reintroduces the risk of command injection. Only enable it when you fully trust the command source and payload.
-
-Replace `/path/to/super-shell-mcp` with the actual path where you cloned the repository.
-
-> **Note**:
-> - For Roo Code: Setting `alwaysAllow` to an empty array `[]` is recommended for security reasons, as it will prompt for approval before executing any commands. If you want to allow specific commands without prompting, you can add their names to the array, for example: `"alwaysAllow": ["execute_command", "get_whitelist"]`.
-> - For Claude Desktop: Setting `alwaysAllow` to `false` is recommended for security reasons. Claude Desktop uses a boolean value instead of an array, where `false` means all commands require approval and `true` means all commands are allowed without prompting.
->
-> **Important**: The `alwaysAllow` parameter is processed by the MCP client (Roo Code or Claude Desktop), not by the Super Shell MCP server itself. The server will work correctly with either format, as the client handles the approval process before sending requests to the server.
-
-### Available Tools
-The server exposes the following MCP tools:
-
-#### `get_platform_info`
-
-Get information about the current platform and shell.
+Read-only. Reports the platform and confirms that commands never run through a shell.
 
 ```json
 {}
 ```
 
+### `get_policy`
 
-#### `execute_command`
+Read-only. Returns every command, its security level, the arguments it accepts, and the trusted program directories. `"args": null` means the command accepts no arguments.
 
-Execute a shell command on the current platform.
+```json
+{}
+```
+
+### `execute_command`
+
+Runs a command from the policy. `command` must be a bare name such as `ls`; a path like `/bin/ls` or `./ls` is refused. Each entry in `args` goes to the program exactly as written.
 
 ```json
 {
@@ -280,345 +140,153 @@ Execute a shell command on the current platform.
 }
 ```
 
-#### `get_whitelist`
+Commands run in the directory the server was started in, and there's no option to change it. Claude Desktop on macOS starts the server in `/`, so `package.json` there means `/package.json`. Use full paths. There's no shell, so `~` and `$HOME` are not expanded, and neither are pipes, redirection, globs or `$(...)`.
 
-Get the list of whitelisted commands.
+A command that exits with a non-zero status comes back as an error with its exit code, stdout and stderr. A command is stopped if its output goes over 1 MiB or it runs longer than the timeout (30 seconds by default).
 
-```json
-{}
-```
+## Approval
 
-#### `add_to_whitelist`
+A `requires_approval` command runs only after a person approves it. The server picks one way to ask, never both:
 
-Add a command to the whitelist.
+1. **The client's own prompt**, if the client declared form-mode MCP `elicitation` (Claude Code does). Tick "Run this command" and accept.
+2. **Otherwise, a system dialog** on macOS and Windows. Claude Desktop doesn't declare elicitation for local servers, so this is how approval works there. The server shows the dialog itself, so the model has no tool that can answer it.
+3. **Otherwise, the command is refused.** Linux has no dialog, so on Linux a client without elicitation can only run safe commands.
 
-```json
-{
-  "command": "python3",
-  "securityLevel": "safe",
-  "description": "Run Python 3 scripts"
-}
-```
+Once the server has asked, that answer stands. A declined prompt never falls through to the dialog.
 
-#### `update_security_level`
+**What you see.** The prompt shows the exact program path, the working directory, and each argument on its own numbered line with its length. Characters that could hide or fake text (non-printable characters, Markdown and HTML characters, runs of spaces, leading or trailing spaces) are shown as `\uXXXX` escapes. A backslash before a letter or digit is shown as it is, so Windows paths stay readable. The dialog title names the client and numbers each dialog.
 
-Update the security level of a whitelisted command.
+**The buttons.** On macOS the dialog has **Deny** and **Approve**, and Deny is the default. On Windows it has **Yes** and **No**, and No is the default. Only Approve (or Yes) runs the command. Deny, No, Escape and closing the dialog all refuse.
 
-```json
-{
-  "command": "python3",
-  "securityLevel": "requires_approval"
-}
-```
+**If nobody answers.** When the client cancels the tool call, the dialog closes and the command doesn't run, even if Approve is clicked afterwards. Claude Desktop cancels after 4 minutes. The server's own limit is 10 minutes, and no answer by then is a refusal. A command that was already running when the call is cancelled is killed.
 
-#### `remove_from_whitelist`
+**Turning the dialog off.** Set `SUPER_SHELL_NATIVE_APPROVAL=off` (or `0`, `false`, `no`, in any case). Approval-gated commands are then refused unless the client supports elicitation. Nothing turns an approval channel on.
 
-Remove a command from the whitelist.
+**Limits on the dialog:**
 
-```json
-{
-  "command": "python3"
-}
-```
+- Only one super-shell-mcp dialog is on screen at a time, even across several servers, and the next one waits 1.5 seconds after the last closes, whichever server showed it.
+- A request identical to one already waiting is refused.
+- After 3 denied or unanswered dialogs within 5 minutes, the dialog is refused for 5 minutes.
+- A prompt over 8000 characters is refused, not cut off. The dialog can't scroll, so it also refuses anything over 1500 characters or 30 lines, or any single argument over 300 characters as shown.
 
-#### `get_pending_commands`
+## Command policy
 
-Get the list of commands pending approval.
+The policy is built into the server, picked by platform at startup, and fixed while the server runs. Each request is checked in this order, and the first failure refuses it:
 
-```json
-{}
-```
+1. **Bare name.** No `/`, `\`, `:` or NUL, and not empty.
+2. **In the policy.** Unknown commands are refused.
+3. **Not forbidden.**
+4. **Arguments allowed.** Every flag must be on the command's list. Short flags can be combined only if every letter is allowed (`-la`). A flag that takes a value must get one that matches its pattern (`-n 5`, `-n5`). Long options must match exactly. `--` ends option parsing. A flag after an operand is still checked, because GNU tools read it as a flag. A command without an argument list accepts no arguments. `head` and `tail` refuse operands starting with `+`. **A disallowed argument is refused outright. It is never sent for approval.**
+5. **No special files** (macOS and Linux). An operand that exists and is a device, FIFO or socket, directly or through a link, is refused. It's checked exactly as the program will open it, and again right before the program starts. A path that doesn't exist is passed through for the program to report. `echo` is exempt because its operands are text.
+6. **Program found in a trusted directory.** The name is looked up only in `/bin`, `/usr/bin`, `/usr/sbin` and `/sbin`, or `%SystemRoot%\System32` on Windows, never via `PATH`. On macOS and Linux, the file and every directory above it must be owned by root and not world-writable, and group-writable only if the group is root's. `/usr/local/bin` and `/opt/homebrew/bin` are never used.
+7. **Capacity.** At most 4 commands run at once, counting those waiting for approval. Further calls are refused, not queued.
+8. **Approved, if required.** See [Approval](#approval).
 
-#### `approve_command`
+The program then runs with no shell, a minimal environment built by the server (`PATH` set to the trusted directories), stdin closed, a timeout and an output limit. On macOS and Linux each command runs in its own process group, and the group is killed on a timeout, on output overflow, or when the server stops.
 
-Approve a pending command.
+### Default commands
 
-```json
-{
-  "commandId": "command-uuid-here"
-}
-```
+Run `get_policy` for the full argument lists. No default command allows recursion.
 
-#### `deny_command`
+#### macOS and Linux
 
-Deny a pending command.
+| Command | Level | Allowed flags (operands are allowed unless noted) |
+|---|---|---|
+| `echo` | Safe | `-n` |
+| `ls` | Safe | `-1 -A -F -a -d -h -l -r -t` (no `-R`) |
+| `pwd` | Safe | none, no operands |
+| `wc` | Safe | `-l -w -c -m` |
+| `cat` | Requires approval | `-n -b -s` |
+| `head` | Requires approval | `-n N`, `-c N` (no `+` operands) |
+| `tail` | Requires approval | `-n N`, `-c N` (no follow mode, no `+` operands) |
+| `grep` | Requires approval | `-i -n -v -c -l -L -w -x -E -F -h -H -o -q -s`, `-A/-B/-C/-m N`, `-e PATTERN` (no `-r`, `-R`, `-d`, `-f`) |
+| `mv` | Requires approval | `-n -v` |
+| `cp` | Requires approval | `-n -p -v` (no recursion) |
+| `mkdir` | Requires approval | `-p -v` |
+| `touch` | Requires approval | `-c` |
+| `chmod`, `chown` | Requires approval | none (no recursion) |
+| `rm`, `sudo` | Forbidden | |
 
-```json
-{
-  "commandId": "command-uuid-here",
-  "reason": "This command is potentially dangerous"
-}
-```
+`cat`, `head`, `tail` and `grep` need approval because they can print any file you can read. `find` isn't in the policy: `-exec`, `-delete` and similar actions make it a way to run other programs.
 
-## Default Whitelisted Commands
+#### Windows
 
-The server includes platform-specific command whitelists that are automatically selected based on the detected platform.
+Only real executables in `System32` are offered. cmd.exe builtins (`dir`, `type`, `cd`, `ver`, `echo`, `copy`, `move`, `rename`, `mkdir`, `rmdir`) can't run without a shell, so they aren't available. Flags accept `/` or `-` and are case-insensitive.
 
-### Common Safe Commands (All Platforms)
+Windows hands a program one command line, which the program splits up itself, so Windows arguments are restricted further. No argument may contain a double quote, whitespace, a doubled backslash (UNC `\\server\share`, `\\?\` and `\\.\` paths) or an `\??\` prefix. Operands may not contain `/`, and flags may not contain a second `/`. Operands naming a reserved device (`CON`, `NUL`, `COM1`, `LPT1`, `nul.txt`, ...) are refused. This means Windows paths with spaces can't be passed.
 
-- `echo` - Print text to standard output
+| Command | Level | Allowed flags |
+|---|---|---|
+| `where` | Safe | `/Q /F /T` (no `/R`) |
+| `whoami` | Safe | `/USER /GROUPS /PRIV /ALL /UPN /FQDN /LOGONID`, no operands |
+| `hostname` | Safe | none, no operands |
+| `findstr` | Requires approval | `/B /E /L /R /I /X /V /N /M /O`, `/C:string` (no `/S`, `/F:`, `/G:`, `/D:`) |
+| `attrib` | Requires approval | `+R -R +A -A` (no `/S`) |
+| `del`, `erase`, `format`, `runas` | Forbidden | |
 
-### Unix-like Safe Commands (macOS/Linux)
+## Environment variables
 
-- `ls` - List directory contents
-- `pwd` - Print working directory
-- `echo` - Print text to standard output
-- `cat` - Concatenate and print files
-- `grep` - Search for patterns in files
-- `find` - Find files in a directory hierarchy
-- `cd` - Change directory
-- `head` - Output the first part of files
-- `tail` - Output the last part of files
-- `wc` - Print newline, word, and byte counts
+- `SUPER_SHELL_COMMAND_TIMEOUT`: command timeout in milliseconds. The default is 30000 (30 seconds).
+- `SUPER_SHELL_NATIVE_APPROVAL`: `off`, `0`, `false` or `no` (any case, surrounding spaces ignored) turns the system approval dialog off. Any other value leaves it on and logs a warning at startup.
 
-### Windows-specific Safe Commands
+Removed in 3.0.0. If any of these is set, **the server refuses to start** and says why:
 
-- `dir` - List directory contents
-- `type` - Display the contents of a text file
-- `findstr` - Search for strings in files
-- `where` - Locate programs
-- `whoami` - Display current user
-- `hostname` - Display computer name
-- `ver` - Display operating system version
-### Commands Requiring Approval
+- `SUPER_SHELL_USE_SHELL`
+- `SUPER_SHELL_ENABLE_SHELL`
+- `CUSTOM_SHELL`
+- `SUPER_SHELL_SHELL_PATH`
 
-#### Windows Commands Requiring Approval
+## Security
 
-- `copy` - Copy files
-- `move` - Move files
-- `mkdir` - Create directories
-- `rmdir` - Remove directories
-- `rename` - Rename files
-- `attrib` - Change file attributes
+- Commands run with the permissions of the user running the server.
+- The policy is fixed. No tool can change it, and the model can't approve its own requests. To change the policy, change the source and rebuild.
+- There's no path confinement yet. Once approved, a reader such as `cat` can read any file the user can read, and a write command such as `mv` can change any file the user can change. Read the prompt before you approve it.
+- Anything that can click as you can approve the system dialog, including a computer-use agent or an app with macOS Accessibility permission. Don't leave one running unattended next to this server.
 
-#### Unix Commands Requiring Approval
+[SECURITY.md](SECURITY.md) covers the full security model, the known limits, and how to report a vulnerability privately.
 
+## Upgrading to 3.0
 
-- `mv` - Move (rename) files
-- `cp` - Copy files and directories
-- `mkdir` - Create directories
-- `touch` - Change file timestamps or create empty files
-- `chmod` - Change file mode bits
-- `chown` - Change file owner and group
+- **Removed tools:** `get_whitelist` (use `get_policy`), `add_to_whitelist`, `update_security_level`, `remove_from_whitelist`, `get_pending_commands`, `approve_command`, `deny_command`.
+- **Removed shell mode:** `SUPER_SHELL_USE_SHELL`, `SUPER_SHELL_ENABLE_SHELL`, `CUSTOM_SHELL` and `SUPER_SHELL_SHELL_PATH` now stop the server at startup. Delete them from your client configuration. The `useShell` and `shell` options of `CommandService` now throw.
+- **Approval now asks a person directly.** Commands that used to be queued for `approve_command` are now asked about in your client's prompt or, on macOS and Windows when the client can't ask, in a system dialog. Otherwise they are refused.
+- **Stricter defaults:** `find`, `cd` and the Windows cmd builtins are gone. `cat`, `head`, `tail`, `grep` and `findstr` now need approval. Every command has an argument allowlist.
+- **Commands must be bare names.** `/bin/ls` is refused; use `ls`.
+- **Old `.dxt` or `.mcpb` packages:** remove any pre-3.0.0 extension from Claude Desktop and install a 3.x one.
 
-### Forbidden Commands
-
-#### Windows Forbidden Commands
-
-- `del` - Delete files
-- `erase` - Delete files
-- `format` - Format a disk
-- `runas` - Execute a program as another user
-
-#### Unix Forbidden Commands
-
-- `rm` - Remove files or directories
-- `sudo` - Execute a command as another user
-
-## Security Considerations
-
-- All commands are executed with the permissions of the user running the MCP server
-- Commands requiring approval are held in a queue until explicitly approved
-- Forbidden commands are never executed
-- The server uses Node.js's `execFile` instead of `exec` to prevent shell injection
-- Arguments are validated against allowed patterns when specified
-
-## Extending the Whitelist
-
-You can extend the whitelist by using the `add_to_whitelist` tool. For example:
-
-```json
-{
-  "command": "npm",
-  "securityLevel": "requires_approval",
-  "description": "Node.js package manager"
-}
-```
-
-## NPM Package Information
-
-Super Shell MCP is available as an npm package at [https://www.npmjs.com/package/super-shell-mcp](https://www.npmjs.com/package/super-shell-mcp).
-
-### Benefits of Using NPX
-
-Using the NPX method (as shown in Option 1 of the Configuration section) offers several advantages:
-
-1. **No Manual Setup**: No need to clone the repository, install dependencies, or build the project
-2. **Automatic Updates**: Always uses the latest published version
-3. **Cross-Platform Compatibility**: Works the same way on Windows, macOS, and Linux
-4. **Simplified Configuration**: Shorter configuration with no absolute paths
-5. **Reduced Maintenance**: No local files to manage or update
-
-### Using from GitHub
-
-If you prefer to use the latest development version directly from GitHub:
-
-```json
-"super-shell": {
-  "command": "npx",
-  "args": [
-    "-y",
-    "github:cfdude/super-shell-mcp"
-  ],
-  "alwaysAllow": [],  // For Roo Code
-  "disabled": false
-}
-```
-
-### Publishing Your Own Version
-
-If you want to publish your own modified version to npm:
-
-1. Update the package.json with your details
-2. Ensure the "bin" field is properly configured:
-   ```json
-   "bin": {
-     "super-shell-mcp": "./build/index.js"
-   }
-   ```
-3. Publish to npm:
-   ```bash
-   npm publish
-   ```
-
-## NPX Best Practices
-
-For optimal integration with MCP clients using NPX, this project follows these best practices:
-
-1. **Executable Entry Point**: The main file includes a shebang line (`#!/usr/bin/env node`) and is made executable during build.
-
-2. **Package Configuration**:
-   - `"type": "module"` - Ensures ES Modules are used
-   - `"bin"` field - Maps the command name to the entry point
-   - `"files"` field - Specifies which files to include when publishing
-   - `"prepare"` script - Ensures compilation happens on install
-
-3. **TypeScript Configuration**:
-   - `"module": "NodeNext"` - Proper ES Modules support
-   - `"moduleResolution": "NodeNext"` - Consistent with ES Modules
-
-4. **Automatic Installation and Execution**:
-   - The MCP client configuration uses `npx -y` to automatically install and run the package
-   - No terminal window is tied up as the process runs in the background
-
-5. **Publishing Process**:
-   ```bash
-   # Update version in package.json
-   npm version patch  # or minor/major as appropriate
-   
-   # Build and publish
-   npm publish
-   ```
-
-These practices ensure the MCP server can be started automatically by the MCP client without requiring a separate terminal window, improving user experience and operational efficiency.
+See [CHANGELOG.md](CHANGELOG.md) for the full list.
 
 ## Troubleshooting
 
-### Cross-Platform Issues
+**The server exits at startup saying shell execution was removed.** A removed shell variable is still set. Delete `SUPER_SHELL_USE_SHELL`, `SUPER_SHELL_ENABLE_SHELL`, `CUSTOM_SHELL` and `SUPER_SHELL_SHELL_PATH` from the server's `env`.
 
-#### Windows-Specific Issues
+**"requires approval, and no approval channel is available".** Your client can't ask you, and there's no system dialog: you're on Linux, or `SUPER_SHELL_NATIVE_APPROVAL` is off. Use a client that supports MCP form elicitation, or run the server on macOS or Windows. Safe commands still work.
 
-1. **PowerShell Script Execution Policy**
-   - **Issue**: PowerShell may block script execution with the error "Execution of scripts is disabled on this system"
-   - **Solution**: Run PowerShell as Administrator and execute `Set-ExecutionPolicy RemoteSigned` or use the `-ExecutionPolicy Bypass` parameter when configuring the shell
+**"Argument ... is not permitted".** A flag or operand isn't on that command's allowlist. Check `get_policy` for what the command accepts.
 
-2. **Path Separators**
-   - **Issue**: Windows uses backslashes (`\`) in paths, which need to be escaped in JSON
-   - **Solution**: Use double backslashes (`\\`) in JSON configuration files, e.g., `C:\\Windows\\System32\\cmd.exe`
+**A file isn't found, or the wrong one is used.** Relative paths resolve against the server's start directory, which is `/` under Claude Desktop on macOS. Use full paths, and spell out your home directory instead of `~`.
 
-3. **Command Not Found**
-   - **Issue**: Windows doesn't have Unix commands like `ls`, `grep`, etc.
-   - **Solution**: Use Windows equivalents (`dir` instead of `ls`, `findstr` instead of `grep`)
+**"Program 'x' was not found in the trusted directories", or a refusal naming an owner or a writable directory** (macOS and Linux). Only root-owned system directories are searched, as described in step 6 of [Command policy](#command-policy). A program you installed under `/usr/local/bin` or `/opt/homebrew/bin` won't be found.
 
-#### macOS/Linux-Specific Issues
+**`ls` or `grep` isn't available on Windows.** Windows has its own policy, with `where` and `findstr` in place of the Unix tools. `dir` and `type` are cmd.exe builtins, not programs, so they can't be offered either.
 
-1. **Shell Permissions**
-   - **Issue**: Permission denied when executing commands
-   - **Solution**: Ensure the shell has appropriate permissions with `chmod +x /path/to/shell`
+**A command times out.** Raise `SUPER_SHELL_COMMAND_TIMEOUT` (milliseconds).
 
-2. **Environment Variables**
-   - **Issue**: Environment variables not available in MCP server
-   - **Solution**: Set environment variables in the shell's profile file (`.zshrc`, `.bashrc`, etc.)
+**Android Studio Otter 2 fails with "Expected array, received string".** Android Studio sends `args` as a string instead of an array. That's a bug in its MCP client, not in this server; please report it to JetBrains ([#20](https://github.com/cfdude/super-shell-mcp/issues/20)).
 
-### General Troubleshooting
+## Logging
 
-1. **Shell Detection Issues**
-   - **Issue**: Server fails to detect the correct shell
-   - **Solution**: Explicitly specify the shell path in the configuration
+The server writes to `logs/super-shell-mcp.log`, in a `logs` folder one level above the server's entry script (for a manual install, that's `logs/` in the repository). It prints the full path to stderr at startup. The log records startup, each command request with its arguments, refusals with their reasons, and which approval channel answered.
 
-2. **Command Execution Timeout**
-   - **Issue**: Commands taking too long and timing out
-   - **Solution**: Increase the timeout value in the command service constructor
+## Development
 
-### Logging System
-
-The server includes a comprehensive logging system that writes logs to a file for easier debugging and monitoring:
-
-1. **Log File Location**
-   - Default: `logs/super-shell-mcp.log` in the server's directory
-   - The logs directory is created automatically and tracked by Git (with a .gitkeep file)
-   - Log files themselves are excluded from Git via .gitignore
-   - Contains detailed information about server operations, command execution, and approval workflow
-
-2. **Log Levels**
-   - **INFO**: General operational information
-   - **DEBUG**: Detailed debugging information
-   - **ERROR**: Error conditions and exceptions
-
-3. **Viewing Logs**
-   - Use standard file viewing commands to check logs:
-     ```bash
-     # View the entire log
-     cat logs/super-shell-mcp.log
-     
-     # Follow log updates in real-time
-     tail -f logs/super-shell-mcp.log
-     ```
-
-4. **Log Content**
-   - Server startup and configuration
-   - Command execution requests and results
-   - Approval workflow events (pending, approved, denied)
-   - Error conditions and troubleshooting information
-
-3. **Whitelist Management**
-   - **Issue**: Need to add custom commands to whitelist
-   - **Solution**: Use the `add_to_whitelist` tool to add commands specific to your environment
-
-## Known Issues
-
-### Android Studio Otter 2 Feature Drop Compatibility
-
-**Affected Version**: Android Studio Otter 2 Feature Drop | 2025.2.2 Canary 3 (Build #AI-252.25557.131.2522.14357309)
-
-**Issue**: Android Studio's MCP client implementation incorrectly serializes array parameters as strings when calling the `execute_command` tool. This causes commands with arguments to fail with the error:
-
-```
-Error: Expected array, received string
+```bash
+npm test       # builds, then runs the default suite (never shows a dialog)
+npm run lint
 ```
 
-**Example**:
-```javascript
-// This fails in Android Studio Otter 2
-execute_command(
-  command = "git",
-  args = ["add", "."]  // Sent as string '["add", "."]' instead of array
-)
-```
-
-**Root Cause**: This is a bug in Android Studio's MCP client, not in super-shell-mcp. The server correctly defines `args` as type `array` in its schema, and the issue has been verified to work correctly with:
-- Claude Desktop
-- Official MCP SDK clients
-- Other MCP-compatible tools
-
-**Status**: This is an Android Studio bug. The super-shell-mcp server implements the MCP specification correctly.
-
-**Workaround**: None currently available. Users experiencing this issue should report it to the Android Studio/JetBrains team.
-
-**References**:
-- Issue reported: [#20](https://github.com/cfdude/super-shell-mcp/issues/20)
-- Related documentation: [Android Studio Gemini MCP Integration](https://developer.android.com/studio/gemini/add-mcp-server)
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the test setup, including the macOS test that shows a real dialog.
 
 ## License
 
-This MCP server is licensed under the MIT License. This means you are free to use, modify, and distribute the software, subject to the terms and conditions of the MIT License. For more details, please see the LICENSE file in the project repository.
+MIT. See [LICENSE](LICENSE).

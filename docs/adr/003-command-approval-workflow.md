@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Superseded in 3.0.0. The queue and the `approve_command`/`deny_command` tools let the model approve its own requests. Approval now happens through MCP elicitation, which asks the human; see `SECURITY.md`.
 
 ## Context
 

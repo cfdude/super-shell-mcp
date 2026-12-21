@@ -1,103 +1,83 @@
 #!/usr/bin/env node
-import { McpClient } from '@modelcontextprotocol/sdk/client/index.js';
-import { ChildProcessClientTransport } from '@modelcontextprotocol/sdk/client/child-process.js';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { ElicitRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { fileURLToPath, URL } from 'node:url';
 
 /**
- * Example client for the Mac Shell MCP Server
- * This demonstrates how to connect to the server and use its tools
+ * Example client for the Super Shell MCP server.
+ *
+ * Run `npm run build` first, then `node examples/client-example.js`.
+ *
+ * The policy is fixed in the server: this client can read it, but nothing can change it.
+ * Commands marked requires_approval are asked about through MCP elicitation. This
+ * example declares the `elicitation` capability and DECLINES every request, to show
+ * that a declined command never runs. A real client shows the prompt to a human.
  */
 async function main() {
-  // Create a client transport that connects to the server
-  const transport = new ChildProcessClientTransport({
-    command: 'node',
-    args: ['../build/index.js'],
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [fileURLToPath(new URL('../build/index.js', import.meta.url))],
   });
 
-  // Create the MCP client
-  const client = new McpClient();
-  
+  const client = new Client(
+    { name: 'super-shell-example', version: '1.0.0' },
+    { capabilities: { elicitation: {} } }
+  );
+
+  client.setRequestHandler(ElicitRequestSchema, async (request) => {
+    console.log('\nThe server asked for approval:\n');
+    console.log(request.params.message);
+    console.log('\n(this example declines)');
+    return { action: 'decline' };
+  });
+
+  await client.connect(transport);
   try {
-    // Connect to the server
-    await client.connect(transport);
-    console.log('Connected to Mac Shell MCP Server');
-
-    // List available tools
-    const tools = await client.listTools();
+    const { tools } = await client.listTools();
     console.log('Available tools:');
-    tools.forEach(tool => {
-      console.log(`- ${tool.name}: ${tool.description}`);
-    });
+    for (const tool of tools) console.log(`- ${tool.name}: ${tool.description}`);
 
-    // Get the whitelist
-    console.log('\nWhitelisted commands:');
-    const whitelist = await client.callTool('get_whitelist', {});
-    console.log(whitelist.content[0].text);
-
-    // Execute a safe command
-    console.log('\nExecuting a safe command (ls -la):');
-    const lsResult = await client.callTool('execute_command', {
-      command: 'ls',
-      args: ['-la'],
-    });
-    console.log(lsResult.content[0].text);
-
-    // Add a command to the whitelist
-    console.log('\nAdding a command to the whitelist:');
-    const addResult = await client.callTool('add_to_whitelist', {
-      command: 'node',
-      securityLevel: 'safe',
-      description: 'Execute Node.js scripts',
-    });
-    console.log(addResult.content[0].text);
-
-    // Try executing a command that requires approval
-    console.log('\nExecuting a command that requires approval (mkdir test-dir):');
-    try {
-      const mkdirResult = await client.callTool('execute_command', {
-        command: 'mkdir',
-        args: ['test-dir'],
-      });
-      console.log(mkdirResult.content[0].text);
-    } catch (error) {
-      console.log('Command requires approval. Getting pending commands...');
-      
-      // Get pending commands
-      const pendingCommands = await client.callTool('get_pending_commands', {});
-      const pendingCommandsObj = JSON.parse(pendingCommands.content[0].text);
-      
-      if (pendingCommandsObj.length > 0) {
-        const commandId = pendingCommandsObj[0].id;
-        console.log(`Approving command with ID: ${commandId}`);
-        
-        // Approve the command
-        const approveResult = await client.callTool('approve_command', {
-          commandId,
-        });
-        console.log(approveResult.content[0].text);
-      }
+    const policy = await client.callTool({ name: 'get_policy', arguments: {} });
+    const { commands } = JSON.parse(policy.content[0].text);
+    console.log('\nCommands and security levels:');
+    for (const [name, entry] of Object.entries(commands)) {
+      console.log(`- ${name}: ${entry.securityLevel}`);
     }
 
-    // Clean up - remove the test directory
-    console.log('\nCleaning up:');
-    try {
-      // This will fail because 'rm' is forbidden
-      const rmResult = await client.callTool('execute_command', {
-        command: 'rm',
-        args: ['-rf', 'test-dir'],
-      });
-      console.log(rmResult.content[0].text);
-    } catch (error) {
-      console.log(`Clean-up failed: ${error.message}`);
-      console.log('Note: This is expected because "rm" is a forbidden command');
-    }
+    console.log('\nA safe command (ls -la):');
+    const ls = await client.callTool({
+      name: 'execute_command',
+      arguments: { command: 'ls', args: ['-la'] },
+    });
+    console.log(ls.content[0].text);
 
-  } catch (error) {
-    console.error('Error:', error);
+    console.log('\nA disallowed flag is refused, not sent for approval (ls -R):');
+    const lsR = await client.callTool({
+      name: 'execute_command',
+      arguments: { command: 'ls', args: ['-R'] },
+    });
+    console.log(lsR.content[0].text);
+
+    console.log('\nAn approval-gated command (mkdir example-dir):');
+    const mkdir = await client.callTool({
+      name: 'execute_command',
+      arguments: { command: 'mkdir', args: ['example-dir'] },
+    });
+    console.log(mkdir.content[0].text);
+
+    console.log('\nA forbidden command (rm):');
+    const rm = await client.callTool({
+      name: 'execute_command',
+      arguments: { command: 'rm', args: ['example-dir'] },
+    });
+    console.log(rm.content[0].text);
   } finally {
-    // Disconnect from the server
-    await client.disconnect();
-    console.log('\nDisconnected from Mac Shell MCP Server');
+    await client.close();
   }
 }
 
-main().catch(console.error);
+main().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
