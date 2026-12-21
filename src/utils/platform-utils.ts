@@ -50,15 +50,25 @@ function warnOnce(message: string): void {
 
 /**
  * The Windows directory, `%SystemRoot%`. Only a local drive path with one plain
- * component is used; anything else (unset, UNC, device path, `..`) falls back to
- * `C:\\Windows`, with a warning.
+ * component is used; anything else (unset, UNC, device path, `..`, a component ending in a
+ * dot or a space) falls back to `C:\\Windows`, with a warning.
  */
 export function windowsSystemRoot(
   env: Record<string, string | undefined> = process.env,
   warn: (message: string) => void = warnOnce
 ): string {
   const root = env.SystemRoot || env.SYSTEMROOT;
-  if (root && WINDOWS_SYSTEM_ROOT.test(root) && !/^[A-Za-z]:\\\.+$/.test(root)) return root;
+  // Windows strips trailing dots and spaces from a path component (`C:\\.. ` is `C:\\..`,
+  // `C:\\Windows.` is `C:\\Windows`), so a component ending in either is refused outright,
+  // before the check for a component made only of dots.
+  if (
+    root &&
+    WINDOWS_SYSTEM_ROOT.test(root) &&
+    !/[. ]$/.test(root) &&
+    !/^[A-Za-z]:\\\.+$/.test(root)
+  ) {
+    return root;
+  }
   warn(
     `SystemRoot ${root === undefined ? 'is unset' : `${JSON.stringify(root)} is not a local drive path`}; ` +
       'using C:\\Windows.'

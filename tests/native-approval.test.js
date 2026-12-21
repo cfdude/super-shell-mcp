@@ -350,6 +350,15 @@ describe('Windows invocation (pure logic; Windows itself is unverified)', () => 
     ['nested, escaping upwards', 'C:\\Windows\\..\\Users\\x'],
     ['dot-dot component', 'C:\\..'],
     ['dot component', 'C:\\.'],
+    // Windows strips trailing dots and spaces from a component, so these name `C:\` or
+    // `C:\Windows` in disguise.
+    ['dot-dot component with a trailing space', 'C:\\.. '],
+    ['dot component with a trailing space', 'C:\\. '],
+    ['dot-dot component with a trailing dot', 'C:\\...'],
+    ['dot-dot then spaces and dots', 'C:\\.. . '],
+    ['nested dot-dot with a trailing space', 'C:\\Windows\\.. '],
+    ['component with a trailing dot', 'C:\\Windows.'],
+    ['component with a trailing space', 'C:\\Windows '],
     ['forward slash', 'C:/Windows'],
     ['trailing separator', 'C:\\Windows\\'],
     ['stream or second colon', 'C:\\Windows:x'],
